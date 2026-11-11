@@ -76,6 +76,21 @@ class AnswerTableTest(unittest.TestCase):
         self.assertEqual(decide_answer(ctx("auto", auto_allowed=False), sure("goed"))[0], "reply")
         self.assertEqual(effective_mode(ctx("auto", auto_allowed=False)), "reply")
 
+    def test_grade_without_rubric(self):
+        # Spelschakelaar aan + criteria aanwezig: beoordelen mag, ook zonder goedgekeurde rubric
+        no_rubric = dict(rubric_status="none", grade_without_rubric=True, has_criteria=True)
+        self.assertEqual(effective_mode(ctx("auto", **no_rubric)), "auto")
+        self.assertEqual(decide_answer(ctx("auto", **no_rubric), sure("goed"))[0], "level_up")
+        self.assertEqual(decide_answer(ctx("reply", **no_rubric), sure("goed"))[0], "reply")
+        # Zonder criteria of met de schakelaar uit: terug naar suggest
+        self.assertEqual(effective_mode(ctx("auto", rubric_status="none", grade_without_rubric=True, has_criteria=False)), "suggest")
+        self.assertEqual(effective_mode(ctx("auto", rubric_status="none", grade_without_rubric=False, has_criteria=True)), "suggest")
+        self.assertEqual(decide_answer(ctx("auto", rubric_status="none", grade_without_rubric=True, has_criteria=False), sure("goed"))[0], "suggest")
+        # Altijd-door-mens blijft de level-up tegenhouden, ook met de schakelaar aan
+        self.assertEqual(decide_answer(ctx("auto", auto_allowed=False, **no_rubric), sure("goed"))[0], "reply")
+        # "geen goedgekeurde rubric" is geen twijfel meer als de criteria als maatstaf telt
+        self.assertEqual(decide_answer(ctx("auto", **no_rubric), sure("voldoende"))[0], "level_up")
+
     def test_open_escalation_only_suggest(self):
         for mode in ["reply", "auto"]:
             self.assertEqual(decide_answer(ctx(mode, escalation_open=True), sure("goed"))[0], "suggest")

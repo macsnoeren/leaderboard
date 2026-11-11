@@ -98,7 +98,7 @@ function setAllTeamsAiMode(PDO $db, int $gameId, string $mode, ?int $userId): ?i
 /**
  * AI-instellingen van een spel (blok "AI" in game.php). Geeft een foutmelding terug, of null.
  */
-function updateGameAiSettings(PDO $db, int $gameId, string $mode, int $maxAttempts, int $maxQuestions, ?int $userId): ?string {
+function updateGameAiSettings(PDO $db, int $gameId, string $mode, int $maxAttempts, int $maxQuestions, bool $gradeWithoutRubric, ?int $userId): ?string {
     if (!isValidAiMode($mode)) {
         return 'Kies een geldige AI-modus.';
     }
@@ -107,9 +107,10 @@ function updateGameAiSettings(PDO $db, int $gameId, string $mode, int $maxAttemp
             return "Het maximum aantal $label moet tussen " . AI_LIMIT_MIN . ' en ' . AI_LIMIT_MAX . ' liggen.';
         }
     }
-    $db->prepare("UPDATE games SET ai_mode = ?, ai_max_attempts = ?, ai_max_questions = ? WHERE id = ?")
-       ->execute([$mode, $maxAttempts, $maxQuestions, $gameId]);
-    logAudit($db, $userId, 'GAME_AI_SETTINGS', "AI-instellingen van spel #$gameId: standaardmodus $mode, max. $maxAttempts pogingen en $maxQuestions vragen per 10 minuten");
+    $db->prepare("UPDATE games SET ai_mode = ?, ai_max_attempts = ?, ai_max_questions = ?, ai_grade_without_rubric = ? WHERE id = ?")
+       ->execute([$mode, $maxAttempts, $maxQuestions, $gradeWithoutRubric ? 1 : 0, $gameId]);
+    logAudit($db, $userId, 'GAME_AI_SETTINGS', "AI-instellingen van spel #$gameId: standaardmodus $mode, max. $maxAttempts pogingen en $maxQuestions vragen per 10 minuten"
+        . ', zonder rubric op de criteria: ' . ($gradeWithoutRubric ? 'aan' : 'uit'));
     return null;
 }
 
@@ -413,7 +414,7 @@ function aiWaitingSql(): string {
 function aiPendingTasks(PDO $db, ?int $limit = null): array {
     $stmt = $db->prepare("
         SELECT t.id AS team_id, t.team_name, t.game_id, t.current_level, t.ai_mode,
-               " . effectiveStatusSql('g') . " AS game_status, g.ai_max_attempts, g.ai_max_questions,
+               " . effectiveStatusSql('g') . " AS game_status, g.ai_max_attempts, g.ai_max_questions, g.ai_grade_without_rubric,
                a.id AS assignment_id, a.title AS assignment_title, a.description, a.instruction, a.criteria, a.time_limit,
                a.ai_rubric, a.ai_rubric_status, a.ai_auto_allowed,
                tm.id AS message_id, tm.created_at AS message_time
@@ -443,6 +444,7 @@ function aiPendingTasks(PDO $db, ?int $limit = null): array {
             'message_time' => $row['message_time'],
             'ai_mode' => $row['ai_mode'] ?: 'suggest',
             'ai_auto_allowed' => (int)$row['ai_auto_allowed'] === 1,
+            'grade_without_rubric' => (int)($row['ai_grade_without_rubric'] ?? 0) === 1,
             'rubric' => decodeRubric($row['ai_rubric']),
             'rubric_status' => $row['ai_rubric_status'] ?: 'none',
             'clarifications' => array_map(function ($d) {
@@ -578,7 +580,21 @@ function cancelAiTask(PDO $db, int $teamId, ?int $userId): bool {
 // ---------------------------------------------------------------------------
 
 /**
- * Bijgestelde beslissing. $ctx: game_status, ai_mode, ai_auto_allowed, rubric_status, escalation_open.
+ * Mag de AI deze opdracht automatisch beoordelen (antwoorden/level-up), of hooguit een suggestie doen?
+ * Normaal is een GOEDGEKEURDE rubric nodig. Maar staat de spelschakelaar `grade_without_rubric` aan en heeft
+ * de opdracht een ingevulde criteria (het modelantwoord), dan telt die criteria ook als maatstaf. Dezelfde
+ * regel geldt in de agent (effective_mode() in policy.py) en wordt hier door de server opnieuw gecontroleerd.
+ */
+function aiGradeable(array $ctx): bool {
+    if (($ctx['rubric_status'] ?? 'none') === 'approved') {
+        return true;
+    }
+    return !empty($ctx['grade_without_rubric']) && !empty($ctx['has_criteria']);
+}
+
+/**
+ * Bijgestelde beslissing. $ctx: game_status, ai_mode, ai_auto_allowed, rubric_status, escalation_open,
+ * grade_without_rubric (spelschakelaar), has_criteria (opdracht heeft een modelantwoord).
  * De uitkomst is nooit hoger dan gevraagd (ignored < suggest < reply < level_up); escalate blijft escalate.
  */
 function allowedDecision(array $ctx, string $requested): string {
@@ -597,8 +613,9 @@ function allowedDecision(array $ctx, string $requested): string {
     if ($mode === 'reply' || ($mode === 'auto' && empty($ctx['ai_auto_allowed']))) {
         $max = 'reply';
     }
+    // Zonder een maatstaf (goedgekeurde rubric, of een criteria met de schakelaar aan) hooguit een suggestie
     if (!in_array($mode, ['reply', 'auto'], true) || $status !== 'running'
-        || ($ctx['rubric_status'] ?? 'none') !== 'approved' || !empty($ctx['escalation_open'])) {
+        || !aiGradeable($ctx) || !empty($ctx['escalation_open'])) {
         $max = 'suggest';
     }
     return AI_DECISION_RANK[$requested] <= AI_DECISION_RANK[$max] ? $requested : $max;
@@ -769,7 +786,7 @@ function submitEvaluation(PDO $db, array $p): array {
     if ($intent === 'vraag' && $requested === 'level_up') {
         $requested = 'reply'; // een vraag levert nooit een level-up
     }
-    $stmt = $db->prepare("SELECT t.*, " . effectiveStatusSql('g') . " AS game_status FROM teams t JOIN games g ON g.id = t.game_id WHERE t.id = ?");
+    $stmt = $db->prepare("SELECT t.*, " . effectiveStatusSql('g') . " AS game_status, g.ai_grade_without_rubric FROM teams t JOIN games g ON g.id = t.game_id WHERE t.id = ?");
     $stmt->execute([$teamId]);
     $team = $stmt->fetch(PDO::FETCH_ASSOC);
     if (!$team) {
@@ -799,6 +816,8 @@ function submitEvaluation(PDO $db, array $p): array {
         'ai_mode' => $team['ai_mode'] ?: 'suggest',
         'ai_auto_allowed' => (int)$assignment['ai_auto_allowed'] === 1,
         'rubric_status' => $assignment['ai_rubric_status'] ?: 'none',
+        'grade_without_rubric' => (int)($team['ai_grade_without_rubric'] ?? 0) === 1,
+        'has_criteria' => trim((string)($assignment['criteria'] ?? '')) !== '',
         'escalation_open' => $escalationOpen,
     ], $requested);
 
@@ -942,6 +961,42 @@ function requestDesign(PDO $db, int $assignmentId, int $gameId, ?int $userId): ?
     $db->prepare("UPDATE assignments SET ai_design_status = 'pending', ai_design_round = 0, ai_processing_by = NULL, ai_processing_at = NULL WHERE id = ?")->execute([$assignmentId]);
     logAudit($db, $userId, 'ASSIGNMENT_AI_REQUEST', "AI gevraagd mee te kijken bij opdracht #{$a['assignment_number']} (ID $assignmentId, spel #$gameId)");
     return null;
+}
+
+/**
+ * Zet in één keer alle opdrachten van een spel die nog een rubric nodig hebben bij de opdracht-assistent in de
+ * wachtrij (de agent verwerkt ze op de achtergrond, net als een losse aanvraag). Slaat opdrachten over die al
+ * AI-klaar zijn, al een conceptrubric hebben, al in behandeling zijn, of waar instructie/criteria nog ontbreken.
+ * Geeft de aantallen per categorie terug voor de melding. Verandert nooit een `criteria`.
+ */
+function requestDesignAll(PDO $db, int $gameId, ?int $userId): array {
+    $stmt = $db->prepare("SELECT id, instruction, criteria, ai_rubric_status, ai_design_status FROM assignments WHERE game_id = ? ORDER BY assignment_number ASC");
+    $stmt->execute([$gameId]);
+    $counts = ['queued' => 0, 'busy' => 0, 'approved' => 0, 'has_draft' => 0, 'no_criteria' => 0];
+    $ids = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $a) {
+        $design = $a['ai_design_status'] ?: 'idle';
+        $rubric = $a['ai_rubric_status'] ?: 'none';
+        // Eén categorie per opdracht, in volgorde van voorrang: al bezig > AI-klaar > concept > zonder antwoord
+        if (in_array($design, ['pending', 'questions'], true)) {
+            $counts['busy']++;
+        } elseif ($rubric === 'approved') {
+            $counts['approved']++;
+        } elseif ($rubric === 'draft') {
+            $counts['has_draft']++;
+        } elseif (trim((string)$a['instruction']) === '' || trim((string)$a['criteria']) === '') {
+            $counts['no_criteria']++;
+        } else {
+            $ids[] = (int)$a['id'];
+        }
+    }
+    if ($ids) {
+        $in = implode(',', array_fill(0, count($ids), '?'));
+        $db->prepare("UPDATE assignments SET ai_design_status = 'pending', ai_design_round = 0, ai_processing_by = NULL, ai_processing_at = NULL WHERE id IN ($in)")->execute($ids);
+        $counts['queued'] = count($ids);
+        logAudit($db, $userId, 'ASSIGNMENT_AI_REQUEST_ALL', count($ids) . " opdrachten naar de opdracht-assistent (spel #$gameId)");
+    }
+    return $counts;
 }
 
 /**

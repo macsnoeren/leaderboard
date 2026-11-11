@@ -679,6 +679,279 @@ function copyAssignments(PDO $db, int $fromGame, int $toGame, ?int $userId = nul
     return count($source);
 }
 
+// ---------------------------------------------------------------------------
+// Opdrachten importeren/exporteren als JSON (assignments.php)
+// ---------------------------------------------------------------------------
+
+const ASSIGNMENT_IMPORT_FORMAT = 'operationroom-assignments';
+const ASSIGNMENT_IMPORT_VERSION = 1;
+// Een game-export (manifest.json van de worker) mag ook: daaruit nemen we alleen de lijst 'assignments'
+const ASSIGNMENT_IMPORT_GAME_FORMATS = ['operationroom-game', 'zebrawave-game'];
+const ASSIGNMENT_IMPORT_MAX_BYTES = 1024 * 1024;
+const ASSIGNMENT_IMPORT_MAX_COUNT = 100;
+const ASSIGNMENT_TITLE_MAX_LENGTH = 200;
+const ASSIGNMENT_TEXT_MAX_LENGTH = 50000;
+const ASSIGNMENT_TIME_MAX_MINUTES = 600;
+const ASSIGNMENT_IMPORT_FIELDS = ['title', 'time_limit', 'description', 'instruction', 'criteria', 'ai_auto_allowed'];
+// Velden uit een game-export die de import bewust overslaat: de nummering loopt door, en bijlagen en
+// rubrics voeg je daarna per opdracht toe. Elk ander onbekend veld is een fout, zodat een typfout
+// ("instructie") niet stil een lege opdracht oplevert.
+const ASSIGNMENT_IMPORT_SKIPPED = ['assignment_number', 'artifact_file', 'artifact_name', 'ai_rubric', 'ai_rubric_status'];
+const ASSIGNMENT_IMPORT_MAX_ERRORS = 20;
+// Namen die mensen (en LLM's) voor de hand liggend vinden: de foutmelding noemt dan het goede veld
+const ASSIGNMENT_IMPORT_FIELD_HINTS = [
+    'titel' => 'title', 'name' => 'title', 'naam' => 'title',
+    'tijd' => 'time_limit', 'verwachte_tijd' => 'time_limit', 'expected_time' => 'time_limit', 'minuten' => 'time_limit', 'minutes' => 'time_limit', 'duration' => 'time_limit',
+    'beschrijving' => 'description', 'omschrijving' => 'description', 'verhaal' => 'description',
+    'instructie' => 'instruction', 'opdracht' => 'instruction', 'vraag' => 'instruction', 'question' => 'instruction', 'task' => 'instruction',
+    'beoordeling' => 'criteria', 'beoordelingscriteria' => 'criteria', 'criterium' => 'criteria', 'antwoord' => 'criteria', 'answer' => 'criteria', 'rubric' => 'criteria',
+];
+
+/**
+ * "Opdracht 3 (Titel)" voor één opdracht, anders "Opdrachten 1–5, 8" (opeenvolgende nummers samengevoegd,
+ * na 8 stukken afgekapt).
+ */
+function assignmentNumbersLabel(array $numbers, string $title = ''): string {
+    if (count($numbers) === 1) {
+        return 'Opdracht ' . $numbers[0] . ($title !== '' ? " ($title)" : '');
+    }
+    $parts = [];
+    $start = $prev = null;
+    foreach ($numbers as $n) {
+        if ($prev !== null && $n === $prev + 1) {
+            $prev = $n;
+            continue;
+        }
+        if ($start !== null) {
+            $parts[] = $start === $prev ? (string)$start : "{$start}–{$prev}";
+        }
+        $start = $prev = $n;
+    }
+    $parts[] = $start === $prev ? (string)$start : "{$start}–{$prev}";
+    return 'Opdrachten ' . implode(', ', array_slice($parts, 0, 8)) . (count($parts) > 8 ? ', …' : '');
+}
+
+/**
+ * Leest een JSON-bestand met opdrachten: een object {"format": "operationroom-assignments", "version": 1,
+ * "assignments": [...]}, een losse lijst opdrachten, of een manifest.json van een game-export.
+ * Geeft ['assignments' => [...], 'errors' => [...], 'notices' => [...]]; bij een fout is 'assignments' leeg.
+ * Elke opdracht komt terug met precies de velden van ASSIGNMENT_IMPORT_FIELDS, getrimd en gecontroleerd.
+ */
+function parseAssignmentsJson(string $json): array {
+    $fail = fn(string $error): array => ['assignments' => [], 'errors' => [$error], 'notices' => []];
+    if (strlen($json) > ASSIGNMENT_IMPORT_MAX_BYTES) {
+        return $fail('Het bestand is te groot (maximaal ' . formatBytes(ASSIGNMENT_IMPORT_MAX_BYTES) . ').');
+    }
+    if (strncmp($json, "\xEF\xBB\xBF", 3) === 0) {
+        $json = substr($json, 3);
+    }
+    if (preg_match('//u', $json) !== 1) {
+        return $fail('Het bestand is geen geldige UTF-8-tekst.');
+    }
+    $data = json_decode($json, true, 32);
+    if (json_last_error() !== JSON_ERROR_NONE) {
+        return $fail('Het bestand is geen geldige JSON (' . json_last_error_msg() . ').');
+    }
+    $isList = fn($v): bool => is_array($v) && ($v === [] || array_keys($v) === range(0, count($v) - 1));
+
+    if ($isList($data)) {
+        $items = $data;
+    } elseif (is_array($data)) {
+        $format = $data['format'] ?? ASSIGNMENT_IMPORT_FORMAT;
+        if (!is_string($format) || !in_array($format, array_merge([ASSIGNMENT_IMPORT_FORMAT], ASSIGNMENT_IMPORT_GAME_FORMATS), true)) {
+            return $fail('Onbekend formaat ' . json_encode($format, JSON_UNESCAPED_UNICODE) . '; verwacht "' . ASSIGNMENT_IMPORT_FORMAT . '".');
+        }
+        if ($format === ASSIGNMENT_IMPORT_FORMAT) {
+            if (array_key_exists('version', $data) && $data['version'] !== ASSIGNMENT_IMPORT_VERSION) {
+                return $fail('Onbekende versie ' . json_encode($data['version']) . '; deze site leest versie ' . ASSIGNMENT_IMPORT_VERSION . '.');
+            }
+            if ($extra = array_diff(array_keys($data), ['format', 'version', 'assignments'])) {
+                return $fail('Onbekend veld bovenin het bestand: ' . implode(', ', array_map('strval', $extra)) . '.');
+            }
+        }
+        if (!array_key_exists('assignments', $data)) {
+            return $fail('Het veld "assignments" (de lijst met opdrachten) ontbreekt.');
+        }
+        $items = $data['assignments'];
+    } else {
+        return $fail('Het bestand moet een object met "assignments" of een lijst met opdrachten zijn.');
+    }
+    if (!$isList($items)) {
+        return $fail('"assignments" moet een lijst met opdrachten zijn.');
+    }
+    if (!$items) {
+        return $fail('Het bestand bevat geen opdrachten.');
+    }
+    if (count($items) > ASSIGNMENT_IMPORT_MAX_COUNT) {
+        return $fail('Te veel opdrachten in één bestand (' . count($items) . '; maximaal ' . ASSIGNMENT_IMPORT_MAX_COUNT . ').');
+    }
+
+    // Fouten per melding met de opdrachten waarin ze voorkomen: een bestand met de verkeerde veldnamen
+    // geeft zo één regel per veld ("Opdrachten 1–70: …") in plaats van een regel per veld per opdracht.
+    $errors = [];
+    $addError = function (int $number, string $title, string $message) use (&$errors): void {
+        $errors[$message]['numbers'][] = $number;
+        $errors[$message]['title'] = $errors[$message]['title'] ?? $title;
+    };
+    $skipped = [];
+    $assignments = [];
+    foreach ($items as $i => $item) {
+        $number = $i + 1;
+        // {} wordt in PHP een lege array: die valt hieronder af op de ontbrekende titel
+        if (!is_array($item) || ($item !== [] && $isList($item))) {
+            $addError($number, '', 'geen object.');
+            continue;
+        }
+        $title = isset($item['title']) && is_string($item['title']) ? textCut(trim($item['title']), 60) : '';
+        $own = [];
+        foreach (array_keys($item) as $key) {
+            if (in_array($key, ASSIGNMENT_IMPORT_SKIPPED, true)) {
+                if ($item[$key] !== null && $item[$key] !== '') {
+                    $skipped[$key] = true;
+                }
+            } elseif (!in_array($key, ASSIGNMENT_IMPORT_FIELDS, true)) {
+                $hint = ASSIGNMENT_IMPORT_FIELD_HINTS[strtolower((string)$key)] ?? null;
+                $own[] = "onbekend veld \"$key\"" . ($hint ? " (bedoel je \"$hint\"?)" : ' (toegestaan: ' . implode(', ', ASSIGNMENT_IMPORT_FIELDS) . ')') . '.';
+            }
+        }
+        $row = [];
+        $value = $item['title'] ?? null;
+        if (!is_string($value) || trim($value) === '') {
+            $own[] = 'de titel (title) ontbreekt.';
+        } elseif (textLength(trim($value)) > ASSIGNMENT_TITLE_MAX_LENGTH) {
+            $own[] = 'de titel is te lang (maximaal ' . ASSIGNMENT_TITLE_MAX_LENGTH . ' tekens).';
+        } else {
+            $row['title'] = trim($value);
+        }
+        $time = $item['time_limit'] ?? 0;
+        if (!is_int($time) || $time < 0 || $time > ASSIGNMENT_TIME_MAX_MINUTES) {
+            $own[] = 'time_limit moet een geheel aantal minuten zijn (0–' . ASSIGNMENT_TIME_MAX_MINUTES . ', 0 = niet tonen).';
+        } else {
+            $row['time_limit'] = $time;
+        }
+        foreach (['description', 'instruction', 'criteria'] as $field) {
+            $text = $item[$field] ?? '';
+            if (!is_string($text)) {
+                $own[] = "$field moet tekst zijn.";
+            } elseif (textLength(trim($text)) > ASSIGNMENT_TEXT_MAX_LENGTH) {
+                $own[] = "$field is te lang (maximaal " . ASSIGNMENT_TEXT_MAX_LENGTH . ' tekens).';
+            } else {
+                $row[$field] = trim($text);
+            }
+        }
+        // Zoals in de game-export: true/false of 1/0. Weglaten = de AI mag (zoals een nieuwe opdracht).
+        $auto = $item['ai_auto_allowed'] ?? true;
+        if (!is_bool($auto) && $auto !== 0 && $auto !== 1) {
+            $own[] = 'ai_auto_allowed moet true of false zijn.';
+        } else {
+            $row['ai_auto_allowed'] = (bool)$auto;
+        }
+        foreach ($own as $message) {
+            $addError($number, $title, $message);
+        }
+        if (!$own) {
+            $assignments[] = $row;
+        }
+    }
+
+    if ($errors) {
+        $lines = [];
+        foreach ($errors as $message => $e) {
+            $lines[] = assignmentNumbersLabel($e['numbers'], $e['title']) . ': ' . $message;
+        }
+        if (count($lines) > ASSIGNMENT_IMPORT_MAX_ERRORS) {
+            $more = count($lines) - ASSIGNMENT_IMPORT_MAX_ERRORS;
+            $lines = array_slice($lines, 0, ASSIGNMENT_IMPORT_MAX_ERRORS);
+            $lines[] = "… en nog $more " . ($more === 1 ? 'fout' : 'fouten') . '.';
+        }
+        return ['assignments' => [], 'errors' => $lines, 'notices' => []];
+    }
+    $notices = [];
+    if ($skipped) {
+        $notices[] = 'Niet geïmporteerd: ' . implode(', ', array_keys($skipped))
+            . '. De nummering loopt door na de bestaande opdrachten; bijlagen en rubrics voeg je daarna per opdracht toe.';
+    }
+    return ['assignments' => $assignments, 'errors' => [], 'notices' => $notices];
+}
+
+/**
+ * Voegt opdrachten uit parseAssignmentsJson() achteraan toe aan een spel, in één transactie (alles of niets).
+ * Geen bijlage, geen rubric (status none). Geeft [eerste nummer, laatste nummer] terug.
+ */
+function importAssignments(PDO $db, int $gameId, array $assignments, ?int $userId): array {
+    if (!$assignments) {
+        throw new InvalidArgumentException('Geen opdrachten om te importeren');
+    }
+    $db->beginTransaction();
+    try {
+        $stmt = $db->prepare("SELECT COALESCE(MAX(assignment_number), 0) FROM assignments WHERE game_id = ?");
+        $stmt->execute([$gameId]);
+        $first = (int)$stmt->fetchColumn() + 1;
+        $number = $first - 1;
+        $insert = $db->prepare("INSERT INTO assignments (game_id, assignment_number, title, description, instruction, criteria, time_limit, ai_auto_allowed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+        foreach ($assignments as $a) {
+            $number++;
+            $insert->execute([$gameId, $number, (string)$a['title'], (string)$a['description'], (string)$a['instruction'],
+                              (string)$a['criteria'], (int)$a['time_limit'], !empty($a['ai_auto_allowed']) ? 1 : 0]);
+        }
+        logAudit($db, $userId, 'ASSIGNMENTS_IMPORT', count($assignments) . " opdrachten geïmporteerd uit JSON in spel #$gameId (nummers {$first}–{$number})");
+        $db->commit();
+    } catch (Throwable $e) {
+        $db->rollBack();
+        throw $e;
+    }
+    return [$first, $number];
+}
+
+/**
+ * De opdrachten van een spel in het importformaat, zodat je ze buiten de site kunt bewerken en weer
+ * (in dit of een ander spel) kunt importeren. Zonder bijlagen en rubrics: daarvoor is de game-export.
+ */
+function exportAssignmentsJson(PDO $db, int $gameId): string {
+    $stmt = $db->prepare("SELECT title, time_limit, description, instruction, criteria, ai_auto_allowed FROM assignments WHERE game_id = ? ORDER BY assignment_number ASC");
+    $stmt->execute([$gameId]);
+    $items = array_map(fn(array $a): array => [
+        'title' => (string)$a['title'],
+        'time_limit' => (int)$a['time_limit'],
+        'description' => (string)$a['description'],
+        'instruction' => (string)$a['instruction'],
+        'criteria' => (string)$a['criteria'],
+        'ai_auto_allowed' => (int)$a['ai_auto_allowed'] !== 0,
+    ], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    return json_encode(['format' => ASSIGNMENT_IMPORT_FORMAT, 'version' => ASSIGNMENT_IMPORT_VERSION, 'assignments' => $items],
+                       JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n";
+}
+
+/** Een klein voorbeeldbestand voor de import, met uitleg per veld in de teksten zelf. */
+function assignmentImportExample(): string {
+    return json_encode(['format' => ASSIGNMENT_IMPORT_FORMAT, 'version' => ASSIGNMENT_IMPORT_VERSION, 'assignments' => [
+        [
+            'title' => 'De verdwenen USB-stick',
+            'time_limit' => 20,
+            'description' => "Gisteravond is uit kluis 3 een USB-stick verdwenen.\n\n*Markdown*: dit is het dossier dat het team ziet.",
+            'instruction' => 'Zoek uit wie als laatste de kluis opende en hoe laat.',
+            'criteria' => 'Naam: J. de Vries. Tijdstip: 22:14 (±5 min). Beide nodig. Alleen voor operators en de AI.',
+            'ai_auto_allowed' => true,
+        ],
+        [
+            'title' => 'Alleen een titel is verplicht',
+            'time_limit' => 0,
+            'description' => '',
+            'instruction' => '',
+            'criteria' => '',
+            'ai_auto_allowed' => false,
+        ],
+    ]], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n";
+}
+
+/** Teams die alle opdrachten af hebben (level N+1): na het toevoegen van opdrachten staan ze op de eerste nieuwe. */
+function finishedTeamCount(PDO $db, int $gameId): int {
+    $stmt = $db->prepare("SELECT COUNT(*) FROM teams WHERE game_id = ? AND current_level > (SELECT COUNT(*) FROM assignments WHERE game_id = ?)
+                          AND (SELECT COUNT(*) FROM assignments WHERE game_id = ?) > 0");
+    $stmt->execute([$gameId, $gameId, $gameId]);
+    return (int)$stmt->fetchColumn();
+}
+
 /**
  * Kopieert een spel naar een nieuw spel (concept): instellingen (AI, eindtekst), het logo (een eigen kopie
  * van een upload), de gekoppelde operators en de opdrachten met bijlagen en rubric (copyAssignments()).
@@ -700,10 +973,10 @@ function copyGame(PDO $db, int $fromGame, string $name, ?int $userId, ?string $h
     $db->beginTransaction();
     $files = [];
     try {
-        $db->prepare("INSERT INTO games (name, status, join_code, registration_open, logo_file, created_at, created_by, ai_mode, ai_max_attempts, ai_max_questions, finish_message)
-                      VALUES (?, 'draft', ?, 0, NULL, datetime('now'), ?, ?, ?, ?, ?)")
+        $db->prepare("INSERT INTO games (name, status, join_code, registration_open, logo_file, created_at, created_by, ai_mode, ai_max_attempts, ai_max_questions, finish_message, ai_grade_without_rubric)
+                      VALUES (?, 'draft', ?, 0, NULL, datetime('now'), ?, ?, ?, ?, ?, ?)")
            ->execute([$name, generateJoinCode($db), $userId, $source['ai_mode'] ?? 'suggest', (int)($source['ai_max_attempts'] ?? 5),
-                      (int)($source['ai_max_questions'] ?? 5), $source['finish_message'] ?? null]);
+                      (int)($source['ai_max_questions'] ?? 5), $source['finish_message'] ?? null, (int)($source['ai_grade_without_rubric'] ?? 0)]);
         $newId = (int)$db->lastInsertId();
 
         // Een geüpload logo krijgt een eigen kopie (deleteGame() gooit het weg); een meegeleverd logo (images/…) blijft gedeeld

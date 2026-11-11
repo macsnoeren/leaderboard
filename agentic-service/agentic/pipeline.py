@@ -22,6 +22,9 @@ def task_context(task, flags):
     return {
         "mode": task.get("ai_mode", "suggest"),
         "rubric_status": task.get("rubric_status", "none"),
+        # Spelschakelaar: zonder rubric mag de AI op de criteria beoordelen (als die ingevuld is)
+        "grade_without_rubric": bool(task.get("grade_without_rubric", False)),
+        "has_criteria": bool(str(task.get("criteria", "")).strip()),
         "auto_allowed": bool(task.get("ai_auto_allowed", True)),
         "escalation_open": bool(task.get("escalation_open")),
         "flag_injection": flags["flag_injection"],

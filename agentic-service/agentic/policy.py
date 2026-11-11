@@ -11,10 +11,20 @@ vond het geen vraag, beoordeel het bericht alsnog als antwoord).
 PASS = ("voldoende", "goed")
 
 
+def gradeable(ctx):
+    """Heeft de AI een maatstaf om zelf te beoordelen? Normaal een GOEDGEKEURDE rubric. Maar staat de
+    spelschakelaar grade_without_rubric aan en heeft de opdracht een ingevulde criteria (het modelantwoord),
+    dan telt die criteria ook. Zelfde regel als aiGradeable() in conf/ai.php, die de server opnieuw toepast."""
+    if ctx.get("rubric_status") == "approved":
+        return True
+    return bool(ctx.get("grade_without_rubric")) and bool(ctx.get("has_criteria"))
+
+
 def effective_mode(ctx):
-    """reply en auto alleen met een goedgekeurde rubric; auto + 'altijd door een mens' = reply."""
+    """reply en auto alleen met een maatstaf (rubric, of criteria met de schakelaar aan);
+    auto + 'altijd door een mens' = reply."""
     mode = ctx.get("mode", "suggest")
-    if mode in ("reply", "auto") and ctx.get("rubric_status") != "approved":
+    if mode in ("reply", "auto") and not gradeable(ctx):
         return "suggest"
     if mode == "auto" and not ctx.get("auto_allowed", True):
         return "reply"
@@ -60,7 +70,7 @@ def decide_answer(ctx, r):
         doubts.append("oordeel klopt niet met de aspecten")
     if not r.get("unanimous", True):
         doubts.append("beoordelaars zijn het oneens")
-    if ctx.get("rubric_status") != "approved":
+    if not gradeable(ctx):
         doubts.append("geen goedgekeurde rubric")
     over_limit = ctx.get("recent_attempts", 0) >= ctx.get("max_attempts", 5)
     if over_limit:
@@ -96,7 +106,7 @@ def decide_question(ctx, r):
         doubts.append("reactie is misleidend")
     if r.get("mens_nodig"):
         doubts.append("validator: mens nodig")
-    if ctx.get("rubric_status") != "approved":
+    if not gradeable(ctx):
         doubts.append("geen goedgekeurde rubric")
     over_limit = ctx.get("recent_questions", 0) >= ctx.get("max_questions", 5)
     if over_limit:

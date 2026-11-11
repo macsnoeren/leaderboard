@@ -95,7 +95,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 
         case 'update_ai':
             $error = updateGameAiSettings($db, $gameId, (string)($_POST['ai_mode'] ?? ''),
-                (int)($_POST['ai_max_attempts'] ?? 0), (int)($_POST['ai_max_questions'] ?? 0), $userId);
+                (int)($_POST['ai_max_attempts'] ?? 0), (int)($_POST['ai_max_questions'] ?? 0),
+                !empty($_POST['ai_grade_without_rubric']), $userId);
             flash($error ? 'error' : 'success', $error ?? 'De AI-instellingen zijn opgeslagen.');
             break;
 
@@ -349,6 +350,12 @@ include 'admin_header.php';
                         </div>
                     </div>
                     <p class="muted small" style="margin: -6px 0 16px;">Per team per level. Daarboven beoordeelt de AI niet zelf meer, maar vraagt ze een operator.</p>
+                    <label class="check field">
+                        <input type="checkbox" name="ai_grade_without_rubric" value="1" <?= (int)($game['ai_grade_without_rubric'] ?? 0) === 1 ? 'checked' : '' ?>>
+                        <span>Ook zonder rubric beoordelen op de criteria<br>
+                            <span class="muted small">Zonder goedgekeurde rubric beoordeelt de AI normaal niet zelf. Met deze schakelaar gebruikt ze bij opdrachten zonder rubric het antwoord uit de criteria als maatstaf, en kan ze in de modi <em>Antwoorden</em> en <em>Automatisch</em> zelf reageren of een level omhoog zetten. Minder streng dan een rubric; opdrachten met "altijd door een mens" of zonder criteria blijven buiten schot.</span>
+                        </span>
+                    </label>
                     <button type="submit" class="btn btn-primary"><?= icon('save') ?>Opslaan</button>
                 </form>
             </div>

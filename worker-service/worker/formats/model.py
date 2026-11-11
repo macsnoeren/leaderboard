@@ -37,6 +37,7 @@ class GameInfo:
     ai_max_questions: int = 5
     logo: Optional[FileRef] = None
     finish_message: Optional[str] = None  # eindtekst (Markdown) voor teams die alles hebben opgelost
+    ai_grade_without_rubric: int = 0  # spel mag de AI zonder rubric op de criteria laten beoordelen
 
 
 @dataclass

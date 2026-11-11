@@ -59,14 +59,47 @@ gaan wél in één keer: wil je een export van een vol spel (2 GB) via de websit
 ## Een spel voorbereiden
 
 1. Maak onder **Spellen** een spel aan (of importeer een export, of kopieer een bestaand spel: opdrachten,
-   instellingen en operators gaan mee, teams niet) en zet de opdrachten klaar onder **Opdrachten**. Wil je dat de AI teams antwoordt, laat dan per opdracht een rubric maken en keur die goed.
+   instellingen en operators gaan mee, teams niet) en zet de opdrachten klaar onder **Opdrachten**. Wil je dat de AI teams antwoordt, laat dan per opdracht een rubric maken en keur die goed; met veel opdrachten gebruik je **Laat de AI alle rubrics opstellen** bovenaan de lijst, die op de achtergrond overal een conceptrubric voorstelt om daarna na te lopen. Heb je geen rubrics maar wel een antwoord in de *criteria* per opdracht, zet dan in **Spelinstellingen** de schakelaar *Ook zonder rubric beoordelen op de criteria* aan: de AI beoordeelt dan op dat antwoord (losser dan een rubric, geen controle per aspect).
    Een nieuwe opdracht komt achteraan; de volgorde wijzig je door te slepen (of met de pijltjes) en de
    nummering past zich aan. Opdrachten waar teams al mee bezig zijn (geweest) liggen vast: verplaatsen of
    verwijderen zou een team aan een andere opdracht koppelen.
+   Veel opdrachten tegelijk? Importeer ze uit een JSON-bestand (zie hieronder).
 2. Opdrachten die afhangen van externe omgevingen (zoals de Darknet-chat voor "Darknet Gamers!"): herstart
    die omgeving voor een schone lei, maak er een nieuwe token aan (bijv. `ZEBR-A234`) en zet die in de tekst
    van de opdracht. De link naar de Darknet-chat in de zijbalk komt uit `DARKNET_CHAT_URL` in `config.php`.
 3. Laat teams zich aanmelden via de aanmeldlink van het spel, of maak ze zelf aan, en start het spel.
+
+## Opdrachten importeren uit JSON
+
+Onder **Opdrachten** → **Importeren uit JSON** voeg je meerdere opdrachten in één keer toe aan het actieve spel.
+De pagina toont eerst een voorbeeld (met de nummers die ze krijgen); pas na **Importeren** komen ze erin, achteraan
+en in de volgorde van het bestand, alles of niets. Bijlagen en rubrics zitten er niet in: die voeg je daarna per
+opdracht toe. **Voorbeeldbestand** en **Opdrachten exporteren als JSON** staan op dezelfde kaart.
+
+```json
+{
+  "format": "operationroom-assignments",
+  "version": 1,
+  "assignments": [
+    {
+      "title": "De verdwenen USB-stick",
+      "time_limit": 20,
+      "description": "Het dossier dat het team ziet (Markdown).",
+      "instruction": "De echte opdracht.",
+      "criteria": "Het antwoord; alleen voor operators en de AI.",
+      "ai_auto_allowed": true
+    }
+  ]
+}
+```
+
+- Alleen `title` is verplicht. `time_limit` is in hele minuten (0–600, 0 = niet tonen), `ai_auto_allowed: false`
+  is "Altijd door een mens". Een losse lijst opdrachten (zonder het object eromheen) mag ook.
+- Onbekende velden zijn een fout, zodat een typfout niet stil een lege opdracht oplevert. Max. 100 opdrachten en
+  1 MB per bestand.
+- Een `manifest.json` uit een game-export werkt ook: nummers, bijlagen en rubrics daaruit worden overgeslagen.
+- Teams die al alle opdrachten af hebben, staan na de import op de eerste nieuwe opdracht; het voorbeeld waarschuwt
+  daarvoor.
 
 ## Veel teams tegelijk (AI-agent)
 

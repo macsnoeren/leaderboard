@@ -35,6 +35,16 @@ if (isset($_GET['download'])) {
     sendFile($path, attachmentDisposition(artifactDisplayName($assignment)));
 }
 
+// Voorbeeldbestand voor de import, en de opdrachten van dit spel in hetzelfde formaat
+if (isset($_GET['import_example']) || isset($_GET['export_json'])) {
+    $example = isset($_GET['import_example']);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Content-Disposition: ' . attachmentDisposition($example ? 'opdrachten-voorbeeld.json' : "opdrachten-spel-$gameId.json"));
+    header('X-Content-Type-Options: nosniff');
+    echo $example ? assignmentImportExample() : exportAssignmentsJson($db, $gameId);
+    exit;
+}
+
 // Verwijdert een bestand alleen als geen andere opdracht het nog gebruikt
 function removeArtifact(PDO $db, ?string $file): void {
     if (!$file) {
@@ -53,6 +63,20 @@ const DESIGN_STATUS_TEXT = [
     'questions' => 'De AI heeft vragen. Beantwoord ze hieronder; daarna kijkt ze opnieuw.',
     'failed' => 'De AI kon deze opdracht niet bekijken (model niet bereikbaar?). Probeer het opnieuw.',
 ];
+
+// Kleine badge voor de lijst: de ontwerpstatus van de opdracht-assistent (leeg bij idle; dan telt de rubric-badge)
+function designStatusBadge(string $status): string {
+    $badges = [
+        'pending' => ['badge-warning', 'bot', 'AI bezig'],
+        'questions' => ['badge-warning', 'message', 'AI heeft een vraag'],
+        'failed' => ['badge-danger', 'alert', 'AI mislukt'],
+    ];
+    if (!isset($badges[$status])) {
+        return '';
+    }
+    [$class, $iconName, $label] = $badges[$status];
+    return '<span class="badge ' . $class . ' design-badge">' . icon($iconName) . htmlspecialchars($label) . '</span>';
+}
 
 // Dialoog van de opdracht-assistent als HTML (ook voor de live update)
 function renderDialog(array $dialog): string {
@@ -114,6 +138,30 @@ if (in_array($_GET['ajax'] ?? '', ['upload_start', 'upload_chunk'], true) && $_S
     $_SESSION['attachment_uploads'] = $uploads;
     header('Content-Type: application/json');
     echo json_encode(['ok' => !isset($result['error'])] + $result);
+    exit;
+}
+
+// Live overzicht van de lijst: per opdracht de rubric- en ontwerpstatus, zodat de pagina na "Alle rubrics
+// opstellen" zonder herladen bijwerkt welke opdracht klaar is, bezig is of een vraag heeft.
+if (($_GET['ajax'] ?? '') === 'design_overview') {
+    $stmt = $db->prepare("SELECT id, ai_rubric_status, ai_design_status FROM assignments WHERE game_id = ?");
+    $stmt->execute([$gameId]);
+    $rows = [];
+    $pending = 0;
+    $questions = 0;
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $a) {
+        $design = $a['ai_design_status'] ?: 'idle';
+        $rubric = $a['ai_rubric_status'] ?: 'none';
+        $pending += $design === 'pending' ? 1 : 0;
+        $questions += $design === 'questions' ? 1 : 0;
+        $rows[(int)$a['id']] = [
+            'rubric_badge' => rubricStatusBadge($rubric),
+            'design_badge' => designStatusBadge($design),
+            'design_status' => $design,
+        ];
+    }
+    header('Content-Type: application/json');
+    echo json_encode(['rows' => $rows, 'pending' => $pending, 'questions' => $questions]);
     exit;
 }
 
@@ -287,6 +335,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         redirect("assignments.php?edit=$id#ai-panel");
     }
 
+    // Laat de AI in één keer een rubric voorstellen voor alle opdrachten die er nog geen hebben
+    if ($_POST['action'] === 'request_design_all') {
+        $c = requestDesignAll($db, $gameId, $userId);
+        if ($c['queued'] > 0) {
+            $skipped = [];
+            if ($c['approved'])    { $skipped[] = $c['approved'] . ' al AI-klaar'; }
+            if ($c['has_draft'])   { $skipped[] = $c['has_draft'] . ' met een conceptrubric'; }
+            if ($c['busy'])        { $skipped[] = $c['busy'] . ' al in behandeling'; }
+            if ($c['no_criteria']) { $skipped[] = $c['no_criteria'] . ' zonder instructie of criteria'; }
+            $msg = $c['queued'] === 1 ? 'De AI stelt voor 1 opdracht een rubric op.' : "De AI stelt voor {$c['queued']} opdrachten een rubric op.";
+            $msg .= ' Je kunt ze zo nalopen; dit werkt op de achtergrond.';
+            if ($skipped) {
+                $msg .= ' Overgeslagen: ' . implode(', ', $skipped) . '.';
+            }
+            flash('success', $msg);
+        } else {
+            $why = $c['no_criteria'] > 0
+                ? 'Vul eerst bij elke opdracht de instructie en de criteria (het antwoord) in.'
+                : 'Alle opdrachten hebben al een rubric of zijn al in behandeling.';
+            flash('error', 'Geen opdrachten in de wachtrij gezet. ' . $why);
+        }
+        redirect('assignments.php');
+    }
+
     // Verwijderen van assignment; de opdrachten erna schuiven één op
     if ($_POST['action'] === 'delete_assignment' && isset($_POST['assignment_id'])) {
         $assignment = findAssignmentInGame($db, (int)$_POST['assignment_id'], $gameId);
@@ -315,6 +387,61 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         }
         redirect('assignments.php');
     }
+
+    // Importeren uit JSON, stap 1: het bestand controleren. Het resultaat (ook de fouten) blijft in de sessie
+    // tot je importeert of annuleert, zodat de pagina eerst een voorbeeld toont. Er komt nog niets in het spel.
+    if ($_POST['action'] === 'import_check') {
+        $file = $_FILES['import_file'] ?? null;
+        if (!$file || $file['error'] === UPLOAD_ERR_NO_FILE) {
+            flash('error', 'Kies eerst een JSON-bestand.');
+            redirect('assignments.php');
+        }
+        if ($file['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($file['tmp_name'])) {
+            flash('error', 'Het uploaden van het bestand is mislukt.');
+            redirect('assignments.php');
+        }
+        $result = (int)$file['size'] > ASSIGNMENT_IMPORT_MAX_BYTES
+            ? ['assignments' => [], 'errors' => ['Het bestand is te groot (maximaal ' . formatBytes(ASSIGNMENT_IMPORT_MAX_BYTES) . ').'], 'notices' => []]
+            : parseAssignmentsJson((string)file_get_contents($file['tmp_name']));
+        $_SESSION['assignment_import'] = $result + [
+            'game_id' => $gameId,
+            'file' => cleanFileName((string)$file['name']),
+            // Hoort bij precies dit voorbeeld: een oud tabblad kan zo niet een nieuwer gecontroleerd bestand importeren
+            'token' => bin2hex(random_bytes(8)),
+        ];
+        redirect('assignments.php#import');
+    }
+
+    // Stap 2: importeren wat in het voorbeeld stond (alles of niets, achteraan)
+    if ($_POST['action'] === 'import_confirm') {
+        $pending = $_SESSION['assignment_import'] ?? null;
+        if (!$pending || (int)$pending['game_id'] !== $gameId || $pending['errors'] || !$pending['assignments']
+            || !hash_equals((string)$pending['token'], (string)($_POST['import_token'] ?? ''))) {
+            flash('error', 'Deze import is verlopen of hoort bij een ander spel. Kies het bestand opnieuw.');
+            redirect('assignments.php');
+        }
+        unset($_SESSION['assignment_import']);
+        try {
+            [$first, $last] = importAssignments($db, $gameId, $pending['assignments'], $userId);
+            $count = $last - $first + 1;
+            flash('success', $count === 1 ? "1 opdracht geïmporteerd als nummer $first." : "$count opdrachten geïmporteerd als nummer {$first}–{$last}.");
+        } catch (Throwable $e) {
+            flash('error', 'Importeren mislukt: ' . $e->getMessage());
+        }
+        redirect('assignments.php');
+    }
+
+    if ($_POST['action'] === 'import_cancel') {
+        unset($_SESSION['assignment_import']);
+        redirect('assignments.php');
+    }
+}
+
+// Een gecontroleerde import die nog wacht; na het wisselen van spel hoort hij er niet meer bij
+$importPreview = $_SESSION['assignment_import'] ?? null;
+if ($importPreview && (int)$importPreview['game_id'] !== $gameId) {
+    unset($_SESSION['assignment_import']);
+    $importPreview = null;
 }
 
 // Ophalen van alle assignments van dit spel
@@ -322,6 +449,23 @@ $stmt = $db->prepare("SELECT * FROM assignments WHERE game_id = ? ORDER BY assig
 $stmt->execute([$gameId]);
 $assignments = $stmt->fetchAll(PDO::FETCH_ASSOC);
 $nextNumber = $assignments ? (int)end($assignments)['assignment_number'] + 1 : 1;
+$importFinished = $importPreview && !$importPreview['errors'] ? finishedTeamCount($db, $gameId) : 0;
+
+// Overzicht voor de opdracht-assistent: hoeveel opdrachten nog een rubric kunnen krijgen, en hoeveel er nu
+// in behandeling zijn of op een antwoord wachten (voedt de knop "Alle rubrics opstellen" en de live-teller)
+$designNeedRubric = 0;  // zonder rubric, met instructie + criteria, niet bezig: kandidaat voor de bulk-actie
+$designPending = 0;     // de AI is er nu mee bezig
+$designQuestions = 0;   // de AI wacht op een antwoord van de operator
+foreach ($assignments as $a) {
+    $ds = $a['ai_design_status'] ?: 'idle';
+    $rs = $a['ai_rubric_status'] ?: 'none';
+    $designPending += $ds === 'pending' ? 1 : 0;
+    $designQuestions += $ds === 'questions' ? 1 : 0;
+    if ($rs === 'none' && in_array($ds, ['idle', 'failed'], true)
+        && trim((string)$a['instruction']) !== '' && trim((string)$a['criteria']) !== '') {
+        $designNeedRubric++;
+    }
+}
 // Opdrachten 1..K liggen vast (teams zijn er al mee bezig geweest); de rest kun je verslepen
 $lockLevel = assignmentLockLevel($db, $gameId);
 $movableCount = count(array_filter($assignments, fn($a) => (int)$a['assignment_number'] > $lockLevel));
@@ -416,6 +560,14 @@ $extraCSS = '
     .upload-bar span { display: block; width: 0; height: 100%; background: var(--brand); transition: width var(--t) var(--ease); }
     .upload-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
     #upload-error { margin: 10px 0 0; }
+    .design-all { margin-bottom: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+    .design-all-hint { margin: 8px 0 0; }
+    .design-all-progress { margin-top: 10px; }
+    .design-badge .icon { width: 13px; height: 13px; }
+    .import-file { font-weight: 500; overflow-wrap: anywhere; }
+    .import-title { overflow-wrap: anywhere; }
+    .import-errors { margin: 8px 0 0; padding-left: 18px; }
+    #import .alert { margin-bottom: 12px; }
     @media (prefers-reduced-motion: reduce) { .upload-bar span { transition: none; } }
 </style>';
 
@@ -428,6 +580,78 @@ include 'admin_header.php';
 
     <div class="grid-main">
         <div>
+            <?php if ($importPreview): ?>
+            <div class="card" id="import">
+                <div class="card-title"><?= icon('inbox') ?>Import controleren<?= $importPreview['file'] !== '' ? ': <span class="import-file">' . htmlspecialchars($importPreview['file']) . '</span>' : '' ?></div>
+                <?php if ($importPreview['errors']): ?>
+                    <?= alertBox('error', 'Dit bestand kan niet geïmporteerd worden; er is niets veranderd. Pas het bestand aan en probeer het opnieuw.'
+                        . '<ul class="import-errors">' . implode('', array_map(fn($e) => '<li>' . htmlspecialchars($e) . '</li>', $importPreview['errors'])) . '</ul>') ?>
+                    <form method="POST" class="btn-row">
+                        <?= csrfField() ?>
+                        <input type="hidden" name="action" value="import_cancel">
+                        <button type="submit" class="btn btn-secondary"><?= icon('x') ?>Sluiten</button>
+                    </form>
+                <?php else:
+                    $importCount = count($importPreview['assignments']);
+                    $importLast = $nextNumber + $importCount - 1;
+                ?>
+                    <p class="muted text-sm" style="margin-bottom: 12px;">
+                        <?= $importCount === 1 ? "Deze opdracht komt achteraan als nummer $nextNumber." : "Deze $importCount opdrachten komen achteraan als nummer {$nextNumber}–{$importLast}, in deze volgorde." ?>
+                        Er is nog niets toegevoegd. Bijlagen en rubrics voeg je daarna per opdracht toe.
+                    </p>
+                    <?php foreach ($importPreview['notices'] as $notice): ?>
+                        <?= alertBox('info', htmlspecialchars($notice)) ?>
+                    <?php endforeach; ?>
+                    <?php if ($importFinished > 0): ?>
+                        <?= alertBox('warning', ($importFinished === 1 ? '1 team heeft' : "$importFinished teams hebben") . ' alle opdrachten af. Na de import ' . ($importFinished === 1 ? 'staat het' : 'staan ze') . " niet meer op Finish, maar op opdracht $nextNumber.") ?>
+                    <?php endif; ?>
+                    <div class="table-scroll">
+                        <table class="table table-compact">
+                            <thead>
+                                <tr>
+                                    <th scope="col">#</th>
+                                    <th scope="col">Titel</th>
+                                    <th scope="col">Tijd</th>
+                                    <th scope="col">Inhoud</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($importPreview['assignments'] as $i => $a): ?>
+                                    <tr>
+                                        <td class="mono"><?= $nextNumber + $i ?></td>
+                                        <td class="import-title"><?= htmlspecialchars($a['title']) ?></td>
+                                        <td class="nowrap"><?= $a['time_limit'] > 0 ? (int)$a['time_limit'] . ' min' : '<span class="muted">—</span>' ?></td>
+                                        <td>
+                                            <div class="assignment-badges">
+                                                <?php foreach (['description' => 'beschrijving', 'instruction' => 'instructie', 'criteria' => 'criteria'] as $field => $label): ?>
+                                                    <?php if ($a[$field] === ''): ?><span class="badge badge-warning" title="Leeg in het bestand"><?= $label ?> leeg</span><?php endif; ?>
+                                                <?php endforeach; ?>
+                                                <?php if (!$a['ai_auto_allowed']): ?><span class="badge" title="Altijd door een mens"><?= icon('user') ?>mens</span><?php endif; ?>
+                                                <?php if ($a['description'] !== '' && $a['instruction'] !== '' && $a['criteria'] !== ''): ?><span class="badge badge-success"><?= icon('check') ?>compleet</span><?php endif; ?>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="btn-row" style="margin-top: 14px;">
+                        <form method="POST" class="inline">
+                            <?= csrfField() ?>
+                            <input type="hidden" name="action" value="import_confirm">
+                            <input type="hidden" name="import_token" value="<?= htmlspecialchars($importPreview['token']) ?>">
+                            <button type="submit" class="btn btn-primary"><?= icon('check') ?><?= $importCount === 1 ? '1 opdracht importeren' : "$importCount opdrachten importeren" ?></button>
+                        </form>
+                        <form method="POST" class="inline">
+                            <?= csrfField() ?>
+                            <input type="hidden" name="action" value="import_cancel">
+                            <button type="submit" class="btn btn-secondary">Annuleren</button>
+                        </form>
+                    </div>
+                <?php endif; ?>
+            </div>
+            <?php endif; ?>
+
             <div class="card">
                 <div class="card-title"><?= icon($edit_assignment ? 'pencil' : 'plus') ?><?= $edit_assignment ? 'Opdracht <span data-number-of="' . (int)$edit_assignment['id'] . '">' . (int)$edit_assignment['assignment_number'] . '</span> bewerken' : 'Nieuwe opdracht' ?></div>
                 <form method="POST" enctype="multipart/form-data">
@@ -607,6 +831,25 @@ include 'admin_header.php';
                 <?php if (empty($assignments)): ?>
                     <?= emptyState('book', 'Nog geen opdrachten in dit spel.') ?>
                 <?php else: ?>
+                <div class="design-all" id="design-all">
+                    <form method="POST" class="btn-row" onsubmit="return confirm('De AI voor alle opdrachten zonder rubric een conceptrubric laten opstellen? Dit werkt op de achtergrond; je loopt ze daarna na.');">
+                        <?= csrfField() ?>
+                        <input type="hidden" name="action" value="request_design_all">
+                        <button type="submit" class="btn btn-secondary" <?= $designNeedRubric > 0 ? '' : 'disabled' ?>>
+                            <?= icon('bot') ?>Laat de AI alle rubrics opstellen<?php if ($designNeedRubric > 0): ?> (<?= $designNeedRubric ?>)<?php endif; ?>
+                        </button>
+                    </form>
+                    <p class="muted small design-all-hint" id="design-all-hint">
+                        <?php if ($designNeedRubric > 0): ?>
+                            De AI stelt een <em>conceptrubric</em> voor bij elke opdracht zonder rubric; daarna keur je ze zelf goed. Opdrachten met een rubric, in behandeling, of zonder criteria slaat ze over.
+                        <?php else: ?>
+                            Geen opdrachten die nog een rubric nodig hebben. De AI stelt rubrics op voor opdrachten met een instructie en criteria, maar zonder rubric.
+                        <?php endif; ?>
+                    </p>
+                    <div class="alert alert-info design-all-progress" id="design-all-progress" role="status"<?= $designPending > 0 || $designQuestions > 0 ? '' : ' hidden' ?>>
+                        <?= icon('bot') ?><div id="design-all-progress-text"></div>
+                    </div>
+                </div>
                 <?php if ($movableCount > 1 || $lockedText): ?>
                     <p class="muted text-sm order-hint">
                         <?php if ($movableCount > 1): ?>Sleep een opdracht aan het handvat (<?= icon('grip') ?>) of gebruik de pijltjes ernaast om de volgorde te wijzigen; de nummering past zich aan.<?php endif; ?>
@@ -627,7 +870,7 @@ include 'admin_header.php';
                                 $number = (int)$a['assignment_number'];
                                 $locked = $number <= $lockLevel;
                             ?>
-                                <tr data-id="<?= (int)$a['id'] ?>" data-title="<?= htmlspecialchars($a['title']) ?>"<?= $locked ? ' data-locked="1"' : '' ?><?= $edit_assignment && (int)$edit_assignment['id'] === (int)$a['id'] ? ' style="background: var(--brand-soft);"' : '' ?>>
+                                <tr data-id="<?= (int)$a['id'] ?>" data-title="<?= htmlspecialchars($a['title']) ?>" data-design="<?= htmlspecialchars($a['ai_design_status'] ?: 'idle') ?>"<?= $locked ? ' data-locked="1"' : '' ?><?= $edit_assignment && (int)$edit_assignment['id'] === (int)$a['id'] ? ' style="background: var(--brand-soft);"' : '' ?>>
                                     <td class="order-cell">
                                         <?php if ($locked): ?>
                                             <span title="Ligt vast: teams zijn al met deze opdracht bezig (geweest)"><?= icon('lock') ?><span class="sr-only">vergrendeld,</span></span>
@@ -646,7 +889,8 @@ include 'admin_header.php';
                                         <button type="button" class="title-link" title="Opdracht bekijken" onclick='openViewModal(this, <?= json_encode(['title' => $a['title'], 'description' => $a['description'], 'instruction' => $a['instruction'], 'criteria' => $a['criteria'], 'file' => $a['artifact_file'] ? artifactDownloadUrl($a) : null, 'file_name' => artifactDisplayName($a)], JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_TAG | JSON_HEX_AMP) ?>)'><?= htmlspecialchars($a['title']) ?></button>
                                         <?php if ($a['artifact_file']): ?><div class="small muted attachment-hint" title="<?= htmlspecialchars(artifactDisplayName($a)) ?>"><?= icon('paperclip') ?> <?= htmlspecialchars(artifactDisplayName($a)) ?></div><?php endif; ?>
                                         <div class="assignment-badges" title="Rubric voor de AI">
-                                            <?= rubricStatusBadge($a['ai_rubric_status'] ?: 'none') ?>
+                                            <span class="js-rubric-badge"><?= rubricStatusBadge($a['ai_rubric_status'] ?: 'none') ?></span>
+                                            <span class="js-design-badge"><?= designStatusBadge($a['ai_design_status'] ?: 'idle') ?></span>
                                             <?php if ((int)$a['ai_auto_allowed'] === 0): ?><span class="badge" title="Altijd door een mens"><?= icon('user') ?>mens</span><?php endif; ?>
                                         </div>
                                     </td>
@@ -690,6 +934,21 @@ include 'admin_header.php';
                 </form>
             </div>
             <?php endif; ?>
+
+            <div class="card">
+                <div class="card-title"><?= icon('inbox') ?>Importeren uit JSON</div>
+                <p class="muted text-sm" style="margin-bottom: 14px;">Meerdere opdrachten in één keer: per opdracht <span class="mono">title</span>, <span class="mono">time_limit</span> (minuten), <span class="mono">description</span>, <span class="mono">instruction</span> en <span class="mono">criteria</span>. Je ziet eerst een voorbeeld; daarna komen ze achteraan. Bijlagen en rubrics voeg je daarna per opdracht toe.</p>
+                <form method="POST" enctype="multipart/form-data" class="btn-row">
+                    <?= csrfField() ?>
+                    <input type="hidden" name="action" value="import_check">
+                    <input type="file" name="import_file" accept=".json,application/json" required style="flex: 1; width: auto; min-width: 0;" aria-label="JSON-bestand met opdrachten">
+                    <button type="submit" class="btn btn-primary">Controleren</button>
+                </form>
+                <div class="btn-row" style="margin-top: 10px;">
+                    <a href="assignments.php?import_example=1" class="btn btn-ghost btn-sm"><?= icon('download') ?>Voorbeeldbestand</a>
+                    <?php if ($assignments): ?><a href="assignments.php?export_json=1" class="btn btn-ghost btn-sm"><?= icon('download') ?>Opdrachten exporteren als JSON</a><?php endif; ?>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -978,6 +1237,58 @@ $extraJS .= <<<'JS'
         window.addEventListener('beforeunload', e => {
             if (controller && !uploadId.value) e.preventDefault();
         });
+    })();
+
+    // Live overzicht na "Laat de AI alle rubrics opstellen": zolang er opdrachten bij de AI in behandeling zijn,
+    // peilt de pagina elke paar seconden de status en werkt de badges en de teller bij, zonder herladen.
+    (function () {
+        const body = document.getElementById('assignment-rows');
+        const progress = document.getElementById('design-all-progress');
+        if (!body || !progress) return;
+        const progressText = document.getElementById('design-all-progress-text');
+        let timer = null;
+
+        function anyPending() {
+            return Array.from(body.querySelectorAll('tr[data-design]')).some(r => r.dataset.design === 'pending');
+        }
+        function render(pending, questions) {
+            const parts = [];
+            if (pending) parts.push(pending === 1 ? 'De AI is met 1 opdracht bezig' : 'De AI is met ' + pending + ' opdrachten bezig');
+            if (questions) parts.push(questions === 1 ? '1 opdracht wacht op je antwoord' : questions + ' opdrachten wachten op je antwoord');
+            if (parts.length) {
+                progressText.textContent = parts.join('; ') + '.';
+                progress.hidden = false;
+            } else {
+                progressText.textContent = 'De AI is klaar met alle rubrics. Loop ze na en keur ze goed.';
+                progress.hidden = false;
+            }
+        }
+        async function poll() {
+            let data;
+            try {
+                const res = await fetch('assignments.php?ajax=design_overview', { headers: { 'X-Requested-With': 'fetch' } });
+                if (!res.ok) return schedule();
+                data = await res.json();
+            } catch (e) { return schedule(); }
+            Object.entries(data.rows || {}).forEach(([id, info]) => {
+                const row = body.querySelector('tr[data-id=\"' + id + '\"]');
+                if (!row) return;
+                row.dataset.design = info.design_status;
+                const rb = row.querySelector('.js-rubric-badge');
+                const dbg = row.querySelector('.js-design-badge');
+                if (rb) rb.innerHTML = info.rubric_badge;
+                if (dbg) dbg.innerHTML = info.design_badge;
+            });
+            render(data.pending || 0, data.questions || 0);
+            if (data.pending > 0) { schedule(); }
+        }
+        function schedule() { timer = setTimeout(poll, 4000); }
+
+        // Alleen peilen als er nu iets bij de AI loopt; anders pas na een nieuwe bulk-actie (dan is de pagina herladen)
+        if (anyPending()) { render(
+            Array.from(body.querySelectorAll('tr[data-design]')).filter(r => r.dataset.design === 'pending').length,
+            Array.from(body.querySelectorAll('tr[data-design]')).filter(r => r.dataset.design === 'questions').length
+        ); schedule(); }
     })();
 </script>
 JS;

@@ -19,7 +19,7 @@ function freshDb(): PDO {
     $db = new PDO('sqlite::memory:');
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $db->exec("CREATE TABLE teachers (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, role TEXT DEFAULT 'user')");
-    $db->exec("CREATE TABLE games (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', join_code TEXT UNIQUE, registration_open INTEGER DEFAULT 0, logo_file TEXT, status_message TEXT, started_at DATETIME, ends_at DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, created_by INTEGER, ai_mode TEXT DEFAULT 'suggest', ai_max_attempts INTEGER DEFAULT 5, ai_max_questions INTEGER DEFAULT 5, finish_message TEXT)");
+    $db->exec("CREATE TABLE games (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', join_code TEXT UNIQUE, registration_open INTEGER DEFAULT 0, logo_file TEXT, status_message TEXT, started_at DATETIME, ends_at DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, created_by INTEGER, ai_mode TEXT DEFAULT 'suggest', ai_max_attempts INTEGER DEFAULT 5, ai_max_questions INTEGER DEFAULT 5, finish_message TEXT, ai_grade_without_rubric INTEGER DEFAULT 0)");
     $db->exec("CREATE TABLE game_teachers (game_id INTEGER NOT NULL, teacher_id INTEGER NOT NULL, PRIMARY KEY (game_id, teacher_id))");
     $db->exec("CREATE TABLE teams (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER, team_name TEXT, email TEXT, current_level INTEGER DEFAULT 0, level_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, access_token TEXT UNIQUE, ai_processing_by TEXT, ai_processing_at DATETIME, ai_mode TEXT DEFAULT 'suggest')");
     $db->exec("CREATE UNIQUE INDEX idx_teams_game_name ON teams(game_id, team_name)");
@@ -348,7 +348,7 @@ file_put_contents("$htdocs/artifacts/bron.pdf", 'bijlage');
 file_put_contents("$htdocs/uploads/logo.png", 'logo');
 $from = addGame($db, 'running', '-1 hour');
 $db->prepare("UPDATE games SET logo_file = 'uploads/logo.png', registration_open = 1, started_at = datetime('now', '-2 hours'), status_message = 'Pauze tot 14:00',
-              ai_mode = 'auto', ai_max_attempts = 7, ai_max_questions = 9, finish_message = 'Goed gedaan!' WHERE id = ?")->execute([$from]);
+              ai_mode = 'auto', ai_max_attempts = 7, ai_max_questions = 9, finish_message = 'Goed gedaan!', ai_grade_without_rubric = 1 WHERE id = ?")->execute([$from]);
 $db->exec("INSERT INTO game_teachers (game_id, teacher_id) VALUES ($from, 4), ($from, 5)");
 addAssignments($db, $from, 3);
 $db->exec("UPDATE assignments SET artifact_file = 'artifacts/bron.pdf', artifact_name = 'Kaart.pdf', ai_rubric_status = 'approved' WHERE game_id = $from AND assignment_number = 2");
@@ -361,7 +361,7 @@ $g = getGame($db, $copy);
 $src = getGame($db, $from);
 check('naam getrimd, concept, zonder tijden en statusbericht', $g['name'] === 'Kopie' && $g['status'] === 'draft' && $g['started_at'] === null && $g['ends_at'] === null && $g['status_message'] === null);
 check('nieuwe spelcode, aanmelden dicht', $g['join_code'] !== $src['join_code'] && strlen($g['join_code']) === JOIN_CODE_LENGTH && (int)$g['registration_open'] === 0);
-check('AI-instellingen en eindtekst mee', $g['ai_mode'] === 'auto' && (int)$g['ai_max_attempts'] === 7 && (int)$g['ai_max_questions'] === 9 && $g['finish_message'] === 'Goed gedaan!');
+check('AI-instellingen en eindtekst mee', $g['ai_mode'] === 'auto' && (int)$g['ai_max_attempts'] === 7 && (int)$g['ai_max_questions'] === 9 && $g['finish_message'] === 'Goed gedaan!' && (int)$g['ai_grade_without_rubric'] === 1);
 check('logo is een eigen kopie', $g['logo_file'] !== 'uploads/logo.png' && strpos($g['logo_file'], "uploads/game_{$copy}_logo_") === 0 && file_get_contents("$htdocs/{$g['logo_file']}") === 'logo');
 check('operators mee', $db->query("SELECT teacher_id FROM game_teachers WHERE game_id = $copy ORDER BY teacher_id")->fetchAll(PDO::FETCH_COLUMN) == [4, 5]);
 check('opdrachten 1..3 mee, met bijlage en rubricstatus', assignmentNumbers($db, $copy) === [1, 2, 3]
@@ -737,6 +737,96 @@ array_map('unlink', array_merge(glob("$htdocs/artifacts/*"), glob("$incoming/*")
 rmdir("$htdocs/artifacts");
 rmdir($incoming);
 rmdir($htdocs);
+
+echo "parseAssignmentsJson\n";
+$item = ['title' => '  Kluis  ', 'time_limit' => 20, 'description' => 'Verhaal', 'instruction' => 'Doe dit', 'criteria' => 'Antwoord'];
+$ok = parseAssignmentsJson(json_encode(['format' => 'operationroom-assignments', 'version' => 1, 'assignments' => [$item, ['title' => 'Alleen titel']]]));
+check('geldig bestand: 2 opdrachten, geen fouten', count($ok['assignments']) === 2 && $ok['errors'] === [] && $ok['notices'] === []);
+check('titel getrimd, velden genormaliseerd', $ok['assignments'][0] === ['title' => 'Kluis', 'time_limit' => 20, 'description' => 'Verhaal', 'instruction' => 'Doe dit', 'criteria' => 'Antwoord', 'ai_auto_allowed' => true]);
+check('ontbrekende velden: leeg, 0 en AI toegestaan', $ok['assignments'][1] === ['title' => 'Alleen titel', 'time_limit' => 0, 'description' => '', 'instruction' => '', 'criteria' => '', 'ai_auto_allowed' => true]);
+check('losse lijst mag ook', count(parseAssignmentsJson(json_encode([$item]))['assignments']) === 1);
+check('object zonder format mag ook', count(parseAssignmentsJson(json_encode(['assignments' => [$item]]))['assignments']) === 1);
+check('UTF-8 BOM wordt overgeslagen', count(parseAssignmentsJson("\xEF\xBB\xBF" . json_encode([$item]))['assignments']) === 1);
+check('ai_auto_allowed false en 0 → false', parseAssignmentsJson(json_encode([$item + ['ai_auto_allowed' => false], $item + ['ai_auto_allowed' => 0]]))['assignments'][1]['ai_auto_allowed'] === false);
+$manifest = parseAssignmentsJson(json_encode(['format' => 'operationroom-game', 'format_version' => 3, 'game' => ['name' => 'X'],
+    'assignments' => [$item + ['assignment_number' => 7, 'artifact_file' => 'files/a.pdf', 'ai_rubric' => ['kern' => 'x'], 'ai_rubric_status' => 'approved', 'ai_auto_allowed' => 0]]]));
+check('game-export: opdracht gelezen, extra velden bovenin genegeerd', count($manifest['assignments']) === 1 && $manifest['errors'] === [] && $manifest['assignments'][0]['ai_auto_allowed'] === false);
+check('game-export: overgeslagen velden staan in de melding', count($manifest['notices']) === 1 && strpos($manifest['notices'][0], 'ai_rubric') !== false && strpos($manifest['notices'][0], 'artifact_file') !== false);
+check('lege overgeslagen velden geven geen melding', parseAssignmentsJson(json_encode([$item + ['artifact_file' => null, 'ai_rubric' => null]]))['notices'] === []);
+
+$errorOf = fn($data): string => implode(' | ', parseAssignmentsJson(is_string($data) ? $data : json_encode($data))['errors']);
+check('ongeldige JSON', strpos($errorOf('{"assignments": ['), 'geen geldige JSON') !== false);
+check('geen UTF-8', strpos($errorOf("[{\"title\": \"\xff\"}]"), 'UTF-8') !== false);
+check('te groot', strpos($errorOf(str_repeat(' ', ASSIGNMENT_IMPORT_MAX_BYTES + 1)), 'te groot') !== false);
+check('onbekend formaat', strpos($errorOf(['format' => 'iets', 'assignments' => [$item]]), 'Onbekend formaat') !== false);
+check('onbekende versie', strpos($errorOf(['format' => 'operationroom-assignments', 'version' => 2, 'assignments' => [$item]]), 'versie') !== false);
+check('onbekend veld bovenin', strpos($errorOf(['assignments' => [$item], 'game' => []]), 'bovenin') !== false);
+check('assignments ontbreekt', strpos($errorOf(['format' => 'operationroom-assignments']), 'ontbreekt') !== false);
+check('assignments is geen lijst', strpos($errorOf(['assignments' => ['a' => $item]]), 'lijst') !== false);
+check('lege lijst', strpos($errorOf([]), 'geen opdrachten') !== false);
+check('JSON-waarde zonder lijst of object', strpos($errorOf('"tekst"'), 'object') !== false);
+check('te veel opdrachten', strpos($errorOf(array_fill(0, ASSIGNMENT_IMPORT_MAX_COUNT + 1, $item)), 'Te veel') !== false);
+check('geen object', strpos($errorOf([$item, 'tekst']), 'Opdracht 2: geen object') !== false);
+check('leeg object: titel ontbreekt', strpos($errorOf([new stdClass()]), 'Opdracht 1: de titel (title) ontbreekt') !== false);
+check('titel van alleen spaties', strpos($errorOf([['title' => '   ']]), 'titel') !== false);
+check('titel te lang', strpos($errorOf([['title' => str_repeat('é', ASSIGNMENT_TITLE_MAX_LENGTH + 1)]]), 'te lang') !== false);
+check('onbekend veld met de titel erbij', strpos($errorOf([$item + ['instructie' => 'x']]), 'Opdracht 1 (Kluis): onbekend veld "instructie"') !== false);
+check('time_limit als tekst', strpos($errorOf([['title' => 'a', 'time_limit' => '20']]), 'time_limit') !== false);
+check('time_limit negatief', strpos($errorOf([['title' => 'a', 'time_limit' => -1]]), 'time_limit') !== false);
+check('time_limit te hoog', strpos($errorOf([['title' => 'a', 'time_limit' => ASSIGNMENT_TIME_MAX_MINUTES + 1]]), 'time_limit') !== false);
+check('time_limit als kommagetal', strpos($errorOf([['title' => 'a', 'time_limit' => 1.5]]), 'time_limit') !== false);
+check('instructie geen tekst', strpos($errorOf([['title' => 'a', 'instruction' => ['x']]]), 'instruction moet tekst zijn') !== false);
+check('criteria te lang', strpos($errorOf([['title' => 'a', 'criteria' => str_repeat('x', ASSIGNMENT_TEXT_MAX_LENGTH + 1)]]), 'criteria is te lang') !== false);
+check('ai_auto_allowed ongeldig', strpos($errorOf([['title' => 'a', 'ai_auto_allowed' => 'ja']]), 'ai_auto_allowed') !== false);
+$many = parseAssignmentsJson(json_encode(array_map(fn($i) => ['title' => 'a', "veld$i" => 1], range(1, 30))));
+check('fouten van alle opdrachten, ingekort tot het maximum', count($many['errors']) === ASSIGNMENT_IMPORT_MAX_ERRORS + 1 && strpos(end($many['errors']), 'nog 10 fouten') !== false);
+$dutch = parseAssignmentsJson(json_encode(array_fill(0, 70, ['titel' => 'a', 'beschrijving' => 'b', 'instructie' => 'c', 'beoordeling' => 'd'])));
+check('zelfde fout in alle opdrachten: één regel per melding', count($dutch['errors']) === 5 && strpos($dutch['errors'][0], 'Opdrachten 1–70: onbekend veld "titel"') === 0);
+check('Nederlandse veldnaam geeft een hint', strpos($dutch['errors'][3], '"beoordeling" (bedoel je "criteria"?)') !== false);
+check('nummers samengevoegd', assignmentNumbersLabel([1, 2, 3, 5, 7, 8]) === 'Opdrachten 1–3, 5, 7–8');
+check('lange reeks afgekapt', assignmentNumbersLabel(range(1, 40, 2)) === 'Opdrachten 1, 3, 5, 7, 9, 11, 13, 15, …');
+$mixed = parseAssignmentsJson(json_encode([$item, ['title' => '']]));
+check('één fout → niets geïmporteerd', $mixed['assignments'] === [] && count($mixed['errors']) === 1);
+
+echo "importAssignments en exportAssignmentsJson\n";
+$db = freshDb();
+$game = addGame($db);
+addAssignments($db, $game, 2);
+$parsed = parseAssignmentsJson(json_encode([$item, ['title' => 'Mens', 'ai_auto_allowed' => false]]));
+check('import geeft de nieuwe nummers', importAssignments($db, $game, $parsed['assignments'], 1) === [3, 4]);
+$rows = $db->query("SELECT * FROM assignments WHERE game_id = $game AND assignment_number > 2 ORDER BY assignment_number")->fetchAll(PDO::FETCH_ASSOC);
+check('velden opgeslagen', $rows[0]['title'] === 'Kluis' && (int)$rows[0]['time_limit'] === 20 && $rows[0]['instruction'] === 'Doe dit' && $rows[0]['criteria'] === 'Antwoord' && $rows[0]['description'] === 'Verhaal');
+check('geen bijlage, geen rubric', $rows[0]['artifact_file'] === null && $rows[0]['ai_rubric'] === null && $rows[0]['ai_rubric_status'] === 'none');
+check('ai_auto_allowed 1 en 0', (int)$rows[0]['ai_auto_allowed'] === 1 && (int)$rows[1]['ai_auto_allowed'] === 0);
+check('audit ASSIGNMENTS_IMPORT met de nummers', auditCount($db, 'ASSIGNMENTS_IMPORT') === 1
+      && strpos($db->query("SELECT description FROM audit_logs WHERE event_type = 'ASSIGNMENTS_IMPORT'")->fetchColumn(), 'nummers 3–4') !== false);
+$db->exec("CREATE TRIGGER fail_second BEFORE INSERT ON assignments WHEN NEW.title = 'Faalt' BEGIN SELECT RAISE(ABORT, 'test'); END");
+try {
+    importAssignments($db, $game, parseAssignmentsJson(json_encode([['title' => 'Eerst'], ['title' => 'Faalt']]))['assignments'], 1);
+    $threw = false;
+} catch (Throwable $e) {
+    $threw = true;
+}
+check('fout halverwege: niets toegevoegd', $threw && totalAssignments($db, $game) === 4 && auditCount($db, 'ASSIGNMENTS_IMPORT') === 1);
+$db->exec("DROP TRIGGER fail_second");
+$exported = exportAssignmentsJson($db, $game);
+$back = parseAssignmentsJson($exported);
+check('export is weer te importeren', $back['errors'] === [] && count($back['assignments']) === 4 && $back['assignments'][2]['title'] === 'Kluis' && $back['assignments'][3]['ai_auto_allowed'] === false);
+check('export heeft format en versie', json_decode($exported, true)['format'] === ASSIGNMENT_IMPORT_FORMAT && json_decode($exported, true)['version'] === ASSIGNMENT_IMPORT_VERSION);
+$example = parseAssignmentsJson(assignmentImportExample());
+check('voorbeeldbestand is geldig', $example['errors'] === [] && count($example['assignments']) === 2);
+$other = addGame($db);
+importAssignments($db, $other, $back['assignments'], 1);
+check('import in leeg spel begint bij 1', $db->query("SELECT assignment_number FROM assignments WHERE game_id = $other ORDER BY assignment_number")->fetchAll(PDO::FETCH_COLUMN) == [1, 2, 3, 4]);
+
+echo "finishedTeamCount\n";
+$db = freshDb();
+$game = addGame($db, 'running');
+check('spel zonder opdrachten: geen teams klaar', (addTeam($db, $game, 'Nul', 1) && finishedTeamCount($db, $game) === 0));
+addAssignments($db, $game, 2);
+addTeam($db, $game, 'Bezig', 2);
+addTeam($db, $game, 'Klaar', 3);
+check('alleen teams op Finish tellen', finishedTeamCount($db, $game) === 1);
 
 if ($failures > 0) {
     echo "\n$failures test(s) mislukt\n";

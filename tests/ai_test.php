@@ -24,7 +24,7 @@ function freshDb(): PDO {
     $db = new PDO('sqlite::memory:');
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $db->exec("CREATE TABLE teachers (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, role TEXT DEFAULT 'user')");
-    $db->exec("CREATE TABLE games (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', join_code TEXT UNIQUE, registration_open INTEGER DEFAULT 0, logo_file TEXT, status_message TEXT, started_at DATETIME, ends_at DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, created_by INTEGER, ai_mode TEXT DEFAULT 'suggest', ai_max_attempts INTEGER DEFAULT 5, ai_max_questions INTEGER DEFAULT 5)");
+    $db->exec("CREATE TABLE games (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', join_code TEXT UNIQUE, registration_open INTEGER DEFAULT 0, logo_file TEXT, status_message TEXT, started_at DATETIME, ends_at DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, created_by INTEGER, ai_mode TEXT DEFAULT 'suggest', ai_max_attempts INTEGER DEFAULT 5, ai_max_questions INTEGER DEFAULT 5, finish_message TEXT, ai_grade_without_rubric INTEGER DEFAULT 0)");
     $db->exec("CREATE TABLE game_teachers (game_id INTEGER NOT NULL, teacher_id INTEGER NOT NULL, PRIMARY KEY (game_id, teacher_id))");
     $db->exec("CREATE TABLE teams (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER, team_name TEXT, email TEXT, current_level INTEGER DEFAULT 0, level_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, access_token TEXT UNIQUE, ai_processing_by TEXT, ai_processing_at DATETIME, ai_mode TEXT DEFAULT 'suggest', ai_cancelled_message_id INTEGER)");
     $db->exec("CREATE UNIQUE INDEX idx_teams_game_name ON teams(game_id, team_name)");
@@ -141,10 +141,15 @@ check('alleen teams van dat spel', $db->query("SELECT GROUP_CONCAT(ai_mode) FROM
     && $db->query("SELECT ai_mode FROM teams WHERE id = $c")->fetchColumn() === 'suggest');
 check('games.ai_mode gezet, ander spel niet', getGame($db, $g1)['ai_mode'] === 'off' && getGame($db, $g2)['ai_mode'] === 'suggest');
 check('één GAME_AI_MODE-regel', auditCount($db, 'GAME_AI_MODE') === 1);
-check('instellingen: buiten 1–50 geweigerd', updateGameAiSettings($db, $g1, 'reply', 0, 5, 1) !== null && updateGameAiSettings($db, $g1, 'reply', 5, 51, 1) !== null);
-check('instellingen: ongeldige modus geweigerd', updateGameAiSettings($db, $g1, 'x', 5, 5, 1) !== null);
-check('instellingen opgeslagen', updateGameAiSettings($db, $g1, 'reply', 3, 7, 1) === null
-    && getGame($db, $g1)['ai_max_attempts'] == 3 && getGame($db, $g1)['ai_max_questions'] == 7 && getGame($db, $g1)['ai_mode'] === 'reply');
+check('instellingen: buiten 1–50 geweigerd', updateGameAiSettings($db, $g1, 'reply', 0, 5, false, 1) !== null && updateGameAiSettings($db, $g1, 'reply', 5, 51, false, 1) !== null);
+check('instellingen: ongeldige modus geweigerd', updateGameAiSettings($db, $g1, 'x', 5, 5, false, 1) !== null);
+check('instellingen opgeslagen', updateGameAiSettings($db, $g1, 'reply', 3, 7, false, 1) === null
+    && getGame($db, $g1)['ai_max_attempts'] == 3 && getGame($db, $g1)['ai_max_questions'] == 7 && getGame($db, $g1)['ai_mode'] === 'reply'
+    && (int)getGame($db, $g1)['ai_grade_without_rubric'] === 0);
+check('schakelaar zonder rubric opgeslagen', updateGameAiSettings($db, $g1, 'auto', 3, 7, true, 1) === null
+    && (int)getGame($db, $g1)['ai_grade_without_rubric'] === 1);
+check('schakelaar weer uit', updateGameAiSettings($db, $g1, 'auto', 3, 7, false, 1) === null
+    && (int)getGame($db, $g1)['ai_grade_without_rubric'] === 0);
 
 echo "Rubric\n";
 check('geldige rubric', validateRubric(validRubric()) === null);
@@ -380,6 +385,16 @@ check('auto + ai_auto_allowed 0 → als reply', allowedDecision(['game_status' =
 check('open escalatie → alleen suggest', allowedDecision(['game_status' => 'running', 'ai_mode' => 'auto', 'ai_auto_allowed' => true, 'rubric_status' => 'approved', 'escalation_open' => true], 'reply') === 'suggest');
 check('alles goed → level_up', allowedDecision(['game_status' => 'running', 'ai_mode' => 'auto', 'ai_auto_allowed' => true, 'rubric_status' => 'approved', 'escalation_open' => false], 'level_up') === 'level_up');
 check('onbekende beslissing → suggest', allowedDecision(['game_status' => 'running', 'ai_mode' => 'auto', 'ai_auto_allowed' => true, 'rubric_status' => 'approved', 'escalation_open' => false], 'hack') === 'suggest');
+
+// Schakelaar "zonder rubric op de criteria": geen rubric, maar criteria aanwezig en de schakelaar aan
+$noRubric = ['game_status' => 'running', 'ai_mode' => 'auto', 'ai_auto_allowed' => true, 'rubric_status' => 'none', 'escalation_open' => false];
+check('schakelaar aan + criteria → level_up', allowedDecision($noRubric + ['grade_without_rubric' => true, 'has_criteria' => true], 'level_up') === 'level_up');
+check('schakelaar aan, lege criteria → suggest', allowedDecision($noRubric + ['grade_without_rubric' => true, 'has_criteria' => false], 'level_up') === 'suggest');
+check('schakelaar uit, criteria aanwezig → suggest', allowedDecision($noRubric + ['grade_without_rubric' => false, 'has_criteria' => true], 'reply') === 'suggest');
+check('schakelaar aan + criteria, reply-modus → reply', allowedDecision(['game_status' => 'running', 'ai_mode' => 'reply', 'ai_auto_allowed' => true, 'rubric_status' => 'none', 'escalation_open' => false, 'grade_without_rubric' => true, 'has_criteria' => true], 'level_up') === 'reply');
+check('schakelaar aan + criteria, maar altijd-door-mens → reply', allowedDecision(['game_status' => 'running', 'ai_mode' => 'auto', 'ai_auto_allowed' => false, 'rubric_status' => 'none', 'escalation_open' => false, 'grade_without_rubric' => true, 'has_criteria' => true], 'level_up') === 'reply');
+check('schakelaar negeert een goedgekeurde rubric niet', allowedDecision(['game_status' => 'running', 'ai_mode' => 'auto', 'ai_auto_allowed' => true, 'rubric_status' => 'approved', 'escalation_open' => false, 'grade_without_rubric' => false, 'has_criteria' => false], 'level_up') === 'level_up');
+check('schakelaar aan + criteria, gepauzeerd → suggest', allowedDecision(['game_status' => 'paused', 'ai_mode' => 'auto', 'ai_auto_allowed' => true, 'rubric_status' => 'none', 'escalation_open' => false, 'grade_without_rubric' => true, 'has_criteria' => true], 'level_up') === 'suggest');
 
 echo "Tussenstand\n";
 $db = freshDb();
@@ -660,6 +675,29 @@ check('opnieuw aanvragen begint bij ronde 1', requestDesign($db, $as, $g, 1) ===
 claimDesign($db, $as, 'agent-1');
 check('fout → failed', submitDesign($db, ['agent_id' => 'agent-1', 'assignment_id' => $as, 'error' => 'LLM onbereikbaar'])['status'] === 200 && $status() === 'failed');
 check('na failed opnieuw aanvragen kan', requestDesign($db, $as, $g, 1) === null);
+
+// Bulk: alle opdrachten zonder rubric in één keer naar de opdracht-assistent
+$gb = addGame($db, 'draft');
+$needs1 = addAssignment($db, $gb, 1);                                   // none + idle + criteria → in de wachtrij
+$needs2 = addAssignment($db, $gb, 2);                                   // idem
+$approved = addAssignment($db, $gb, 3, ['ai_rubric_status' => 'approved']);
+$draft = addAssignment($db, $gb, 4, ['ai_rubric_status' => 'draft']);
+$noCrit = addAssignment($db, $gb, 5, ['criteria' => '']);
+$failed = addAssignment($db, $gb, 6);
+$db->exec("UPDATE assignments SET ai_design_status = 'failed' WHERE id = $failed");  // failed telt ook als kandidaat
+$busy = addAssignment($db, $gb, 7);
+$db->exec("UPDATE assignments SET ai_design_status = 'pending' WHERE id = $busy");
+$other = addAssignment($db, $g, 8);                                     // ander spel: blijft onaangeroerd
+$c = requestDesignAll($db, $gb, 1);
+check('bulk telt de categorieën', $c === ['queued' => 3, 'busy' => 1, 'approved' => 1, 'has_draft' => 1, 'no_criteria' => 1]);
+$designOf = fn($id) => $db->query("SELECT ai_design_status FROM assignments WHERE id = $id")->fetchColumn();
+check('kandidaten (none/failed + criteria) → pending', $designOf($needs1) === 'pending' && $designOf($needs2) === 'pending' && $designOf($failed) === 'pending');
+check('AI-klaar, concept, zonder criteria blijven met rust', $designOf($approved) === 'idle' && $db->query("SELECT ai_rubric_status FROM assignments WHERE id = $draft")->fetchColumn() === 'draft' && $designOf($noCrit) === 'idle');
+check('al bezige opdracht blijft pending (ronde niet gereset)', $designOf($busy) === 'pending');
+check('opdracht in een ander spel onaangeroerd', $designOf($other) === 'idle');
+check('bulk-audit ASSIGNMENT_AI_REQUEST_ALL', auditCount($db, 'ASSIGNMENT_AI_REQUEST_ALL') === 1);
+check('niets te doen → geen audit erbij', requestDesignAll($db, $gb, 1) === ['queued' => 0, 'busy' => 4, 'approved' => 1, 'has_draft' => 1, 'no_criteria' => 1]
+    && auditCount($db, 'ASSIGNMENT_AI_REQUEST_ALL') === 1);
 
 echo "Heartbeat en agentstatus\n";
 $db = freshDb();

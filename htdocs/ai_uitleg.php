@@ -114,7 +114,8 @@ include 'admin_header.php';
         </div>
         <ul class="plain">
             <li><strong>Antwoorden</strong> en <strong>Automatisch</strong> werken alleen bij een opdracht met een goedgekeurde rubric (<?= rubricStatusBadge('approved') ?>). Zonder rubric valt de AI voor die opdracht terug op suggesties.</li>
-            <li>Vink bij een opdracht <em>Altijd door een mens</em> aan, dan zet de AI daar nooit zelf een level omhoog: <strong>Automatisch</strong> werkt dan als <strong>Antwoorden</strong>.</li>
+            <li>Wil je dat ook zonder rubric: zet in <a href="game.php">Spelinstellingen</a> de schakelaar <em>Ook zonder rubric beoordelen op de criteria</em> aan. De AI gebruikt dan bij opdrachten zonder rubric het antwoord uit de <em>criteria</em> als maatstaf en kan in <strong>Antwoorden</strong> en <strong>Automatisch</strong> zelf reageren of een level omhoog zetten. Dit is losser dan een rubric: er is geen controle per aspect. Opdrachten zonder ingevulde criteria blijven suggesties.</li>
+            <li>Vink bij een opdracht <em>Altijd door een mens</em> aan, dan zet de AI daar nooit zelf een level omhoog: <strong>Automatisch</strong> werkt dan als <strong>Antwoorden</strong>. Dit geldt ook met de schakelaar hierboven.</li>
             <li>Staat het spel op pauze, dan doet de AI alleen suggesties.</li>
             <li>Teams zien niet of een bericht van jou of van de AI komt: beide verschijnen als “Operator”. In Berichten zie jij wel wat van de AI kwam.</li>
         </ul>
@@ -122,7 +123,7 @@ include 'admin_header.php';
 
     <section class="card" id="rubric">
         <div class="card-title"><?= icon('clipboard') ?>Rubric maken met de opdracht-assistent</div>
-        <p>De AI beoordeelt antwoorden van teams met een <strong>rubric</strong>: per aspect van het antwoord staat beschreven wat onvoldoende, voldoende en goed is. Je kunt de rubric zelf invullen bij een opdracht in <a href="assignments.php">Opdrachten</a>, of de opdracht-assistent laten helpen met <em>Laat de AI meekijken</em>.</p>
+        <p>De AI beoordeelt antwoorden van teams met een <strong>rubric</strong>: per aspect van het antwoord staat beschreven wat onvoldoende, voldoende en goed is. Je kunt de rubric zelf invullen bij een opdracht in <a href="assignments.php">Opdrachten</a>, of de opdracht-assistent laten helpen met <em>Laat de AI meekijken</em>. Heb je veel opdrachten, gebruik dan <em>Laat de AI alle rubrics opstellen</em> bovenaan de lijst: de assistent stelt dan op de achtergrond voor elke opdracht zonder rubric een conceptrubric voor, die je daarna naloopt en goedkeurt.</p>
         <ol class="flow">
             <li>
                 <div class="step-title">Jij schrijft de opdracht en het antwoord</div>
@@ -250,7 +251,7 @@ include 'admin_header.php';
 
     <section class="card" id="beslissen">
         <div class="card-title"><?= icon('check-circle') ?>Wat er met de uitkomst gebeurt</div>
-        <p>Een uitkomst is <strong>zeker</strong> als beoordelaar en validator hetzelfde oordeel geven, de validator akkoord is, niemand om een operator vraagt, alle citaten kloppen, de rubric is goedgekeurd en het team onder de limiet zit. Bij een vraag: de hulp-agent kan hem beantwoorden en de validator ziet niets verklappends of misleidends.</p>
+        <p>Een uitkomst is <strong>zeker</strong> als beoordelaar en validator hetzelfde oordeel geven, de validator akkoord is, niemand om een operator vraagt, alle citaten kloppen, er een maatstaf is (een goedgekeurde rubric, of de criteria met de schakelaar aan) en het team onder de limiet zit. Bij een vraag: de hulp-agent kan hem beantwoorden en de validator ziet niets verklappends of misleidends.</p>
         <div class="table-scroll" style="margin-top: 14px;">
             <table class="table table-compact">
                 <thead><tr><th>Uitkomst</th><th>Zeker?</th><th><?= htmlspecialchars(AI_MODE_LABELS['suggest']) ?></th><th><?= htmlspecialchars(AI_MODE_LABELS['reply']) ?></th><th><?= htmlspecialchars(AI_MODE_LABELS['auto']) ?></th></tr></thead>

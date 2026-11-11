@@ -66,6 +66,7 @@ def read_v3(manifest, reader):
         ai_max_questions=min(50, max(1, _int(g.get("ai_max_questions"), 5))),
         logo=logo,
         finish_message=_finish_message(g.get("finish_message")),
+        ai_grade_without_rubric=1 if g.get("ai_grade_without_rubric") in (1, "1", True) else 0,
     )
     raw = manifest.get("assignments")
     if not isinstance(raw, list) or not all(isinstance(a, dict) for a in raw):

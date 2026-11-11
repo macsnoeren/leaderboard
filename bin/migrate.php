@@ -256,6 +256,12 @@ try {
         $db->exec("ALTER TABLE teams ADD COLUMN ai_cancelled_message_id INTEGER");
     } catch (PDOException $e) {}
 
+    // 26. Spel mag de AI zonder goedgekeurde rubric op de criteria laten beoordelen (Spelinstellingen).
+    //     Standaard uit: zonder deze schakelaar blijft een opdracht zonder rubric alleen een suggestie.
+    try {
+        $db->exec("ALTER TABLE games ADD COLUMN ai_grade_without_rubric INTEGER DEFAULT 0");
+    } catch (PDOException $e) {}
+
     echo "Migratie succesvol uitgevoerd.\n";
 } catch (PDOException $e) {
     echo "Migratie mislukt: " . $e->getMessage() . "\n";
