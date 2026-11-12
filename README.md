@@ -128,6 +128,10 @@ tegelijk iets sturen wacht het laatste team dus al snel 5 à 15 minuten.
   aanroepen per minuut.
 - De limieten per team (antwoorden en vragen per 10 minuten, in **Spelinstellingen**) voorkomen dat één team
   de wachtrij vult.
+- Een openstaande "Operator nodig"-melding bevriest normaal de AI voor dat team tot je hem afhandelt. Wil je
+  escalaties liever later nakijken, zet dan in **Spelinstellingen** *Escalaties blokkeren de AI niet* aan: de
+  AI gaat dan door met automatisch beoordelen en levelen, en gewone twijfel-escalaties blijven in het
+  **AI-logboek** staan. Bij mogelijke manipulatie of misleiding stopt de AI altijd wél.
 
 ## Testen
 

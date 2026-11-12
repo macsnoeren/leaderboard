@@ -96,7 +96,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         case 'update_ai':
             $error = updateGameAiSettings($db, $gameId, (string)($_POST['ai_mode'] ?? ''),
                 (int)($_POST['ai_max_attempts'] ?? 0), (int)($_POST['ai_max_questions'] ?? 0),
-                !empty($_POST['ai_grade_without_rubric']), $userId);
+                !empty($_POST['ai_grade_without_rubric']), !empty($_POST['ai_escalation_nonblocking']), $userId);
             flash($error ? 'error' : 'success', $error ?? 'De AI-instellingen zijn opgeslagen.');
             break;
 
@@ -354,6 +354,12 @@ include 'admin_header.php';
                         <input type="checkbox" name="ai_grade_without_rubric" value="1" <?= (int)($game['ai_grade_without_rubric'] ?? 0) === 1 ? 'checked' : '' ?>>
                         <span>Ook zonder rubric beoordelen op de criteria<br>
                             <span class="muted small">Zonder goedgekeurde rubric beoordeelt de AI normaal niet zelf. Met deze schakelaar gebruikt ze bij opdrachten zonder rubric het antwoord uit de criteria als maatstaf, en kan ze in de modi <em>Antwoorden</em> en <em>Automatisch</em> zelf reageren of een level omhoog zetten. Minder streng dan een rubric; opdrachten met "altijd door een mens" of zonder criteria blijven buiten schot.</span>
+                        </span>
+                    </label>
+                    <label class="check field">
+                        <input type="checkbox" name="ai_escalation_nonblocking" value="1" <?= (int)($game['ai_escalation_nonblocking'] ?? 0) === 1 ? 'checked' : '' ?>>
+                        <span>Escalaties blokkeren de AI niet<br>
+                            <span class="muted small">Normaal bevriest een "Operator nodig"-melding de AI voor dat team tot je hem afhandelt. Met deze schakelaar blijven gewone twijfel-escalaties alleen in het <a href="ai_log.php">AI-logboek</a> staan om later na te kijken, en gaat de AI door met automatisch beoordelen en levelen. Bij mogelijke <strong>manipulatie of misleiding</strong> stopt de AI altijd wél.</span>
                         </span>
                     </label>
                     <button type="submit" class="btn btn-primary"><?= icon('save') ?>Opslaan</button>

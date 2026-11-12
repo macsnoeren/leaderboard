@@ -98,7 +98,7 @@ function setAllTeamsAiMode(PDO $db, int $gameId, string $mode, ?int $userId): ?i
 /**
  * AI-instellingen van een spel (blok "AI" in game.php). Geeft een foutmelding terug, of null.
  */
-function updateGameAiSettings(PDO $db, int $gameId, string $mode, int $maxAttempts, int $maxQuestions, bool $gradeWithoutRubric, ?int $userId): ?string {
+function updateGameAiSettings(PDO $db, int $gameId, string $mode, int $maxAttempts, int $maxQuestions, bool $gradeWithoutRubric, bool $escalationNonblocking, ?int $userId): ?string {
     if (!isValidAiMode($mode)) {
         return 'Kies een geldige AI-modus.';
     }
@@ -107,10 +107,11 @@ function updateGameAiSettings(PDO $db, int $gameId, string $mode, int $maxAttemp
             return "Het maximum aantal $label moet tussen " . AI_LIMIT_MIN . ' en ' . AI_LIMIT_MAX . ' liggen.';
         }
     }
-    $db->prepare("UPDATE games SET ai_mode = ?, ai_max_attempts = ?, ai_max_questions = ?, ai_grade_without_rubric = ? WHERE id = ?")
-       ->execute([$mode, $maxAttempts, $maxQuestions, $gradeWithoutRubric ? 1 : 0, $gameId]);
+    $db->prepare("UPDATE games SET ai_mode = ?, ai_max_attempts = ?, ai_max_questions = ?, ai_grade_without_rubric = ?, ai_escalation_nonblocking = ? WHERE id = ?")
+       ->execute([$mode, $maxAttempts, $maxQuestions, $gradeWithoutRubric ? 1 : 0, $escalationNonblocking ? 1 : 0, $gameId]);
     logAudit($db, $userId, 'GAME_AI_SETTINGS', "AI-instellingen van spel #$gameId: standaardmodus $mode, max. $maxAttempts pogingen en $maxQuestions vragen per 10 minuten"
-        . ', zonder rubric op de criteria: ' . ($gradeWithoutRubric ? 'aan' : 'uit'));
+        . ', zonder rubric op de criteria: ' . ($gradeWithoutRubric ? 'aan' : 'uit')
+        . ', escalaties blokkeren niet: ' . ($escalationNonblocking ? 'aan' : 'uit'));
     return null;
 }
 
@@ -365,6 +366,22 @@ function hasOpenEscalation(PDO $db, int $teamId, int $level): bool {
     return $stmt->fetchColumn() > 0;
 }
 
+/**
+ * Blokkeert een openstaande escalatie de AI voor dit team/level? Normaal (spel zonder de schakelaar) blokkeert
+ * ELKE open escalatie: de AI doet niets tot een operator hem afhandelt. Staat `ai_escalation_nonblocking` aan,
+ * dan blokkeert alleen een HARDE escalatie nog (mogelijke manipulatie/misleiding, `escalation_hard = 1`); een
+ * gewone twijfel-escalatie blijft wel als melding in het logboek staan, maar houdt de AI niet meer tegen.
+ */
+function aiEscalationBlocks(PDO $db, int $teamId, int $level, bool $nonblocking): bool {
+    if (!$nonblocking) {
+        return hasOpenEscalation($db, $teamId, $level);
+    }
+    $stmt = $db->prepare("SELECT 1 FROM ai_evaluations WHERE team_id = ? AND assignment_number = ?
+        AND decision = 'escalate' AND resolved_at IS NULL AND escalation_hard = 1 LIMIT 1");
+    $stmt->execute([$teamId, $level]);
+    return (bool)$stmt->fetchColumn();
+}
+
 function getTeamProgress(PDO $db, int $teamId, int $level): ?array {
     $stmt = $db->prepare("SELECT * FROM ai_team_progress WHERE team_id = ? AND assignment_number = ?");
     $stmt->execute([$teamId, $level]);
@@ -414,7 +431,7 @@ function aiWaitingSql(): string {
 function aiPendingTasks(PDO $db, ?int $limit = null): array {
     $stmt = $db->prepare("
         SELECT t.id AS team_id, t.team_name, t.game_id, t.current_level, t.ai_mode,
-               " . effectiveStatusSql('g') . " AS game_status, g.ai_max_attempts, g.ai_max_questions, g.ai_grade_without_rubric,
+               " . effectiveStatusSql('g') . " AS game_status, g.ai_max_attempts, g.ai_max_questions, g.ai_grade_without_rubric, g.ai_escalation_nonblocking,
                a.id AS assignment_id, a.title AS assignment_title, a.description, a.instruction, a.criteria, a.time_limit,
                a.ai_rubric, a.ai_rubric_status, a.ai_auto_allowed,
                tm.id AS message_id, tm.created_at AS message_time
@@ -454,7 +471,7 @@ function aiPendingTasks(PDO $db, ?int $limit = null): array {
             'recent_questions' => $counts['questions'],
             'max_attempts' => (int)($row['ai_max_attempts'] ?? 5),
             'max_questions' => (int)($row['ai_max_questions'] ?? 5),
-            'escalation_open' => hasOpenEscalation($db, $teamId, $level),
+            'escalation_open' => aiEscalationBlocks($db, $teamId, $level, (int)($row['ai_escalation_nonblocking'] ?? 0) === 1),
             'progress' => getTeamProgress($db, $teamId, $level),
             'messages' => aiTaskMessages($db, $teamId, $level),
         ];
@@ -786,7 +803,7 @@ function submitEvaluation(PDO $db, array $p): array {
     if ($intent === 'vraag' && $requested === 'level_up') {
         $requested = 'reply'; // een vraag levert nooit een level-up
     }
-    $stmt = $db->prepare("SELECT t.*, " . effectiveStatusSql('g') . " AS game_status, g.ai_grade_without_rubric FROM teams t JOIN games g ON g.id = t.game_id WHERE t.id = ?");
+    $stmt = $db->prepare("SELECT t.*, " . effectiveStatusSql('g') . " AS game_status, g.ai_grade_without_rubric, g.ai_escalation_nonblocking FROM teams t JOIN games g ON g.id = t.game_id WHERE t.id = ?");
     $stmt->execute([$teamId]);
     $team = $stmt->fetch(PDO::FETCH_ASSOC);
     if (!$team) {
@@ -810,7 +827,14 @@ function submitEvaluation(PDO $db, array $p): array {
         $assignment = $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
         $stale = $assignment === null;
     }
-    $escalationOpen = !$stale && hasOpenEscalation($db, $teamId, $level);
+    // Zacht (gewone twijfel) of hard (mogelijke manipulatie/misleiding)? Dat bepaalt of een open escalatie later
+    // nog blokkeert als het spel op niet-blokkerend staat. Hard = voorfilter-injectie of de validator die
+    // manipulatie zag; de rest (twijfel, limieten, modelfout) is zacht.
+    $prefilter = is_array($p['prefilter'] ?? null) ? $p['prefilter'] : [];
+    $validatorOut = is_array($p['validator_json'] ?? null) ? $p['validator_json'] : [];
+    $escalationHard = !empty($prefilter['flag_injection']) || !empty($validatorOut['manipulatie_gedetecteerd']);
+    $nonblocking = (int)($team['ai_escalation_nonblocking'] ?? 0) === 1;
+    $escalationOpen = !$stale && aiEscalationBlocks($db, $teamId, $level, $nonblocking);
     $decision = $stale ? 'stale' : allowedDecision([
         'game_status' => $team['game_status'],
         'ai_mode' => $team['ai_mode'] ?: 'suggest',
@@ -830,13 +854,14 @@ function submitEvaluation(PDO $db, array $p): array {
     $models = textCut($models, 500);
 
     $db->prepare("INSERT INTO ai_evaluations (game_id, team_id, team_name, assignment_number, message_id, intent, intent_json, helper_json,
-                  assessor_json, validator_json, verdict, decision, reason, reply_text, escalation_reason, agent_id, models, duration_ms, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))")
+                  assessor_json, validator_json, verdict, decision, reason, reply_text, escalation_reason, agent_id, models, duration_ms, escalation_hard, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))")
        ->execute([(int)$team['game_id'], $teamId, $team['team_name'], $level, $messageId, $intent,
                   aiJson($p['intent_json'] ?? null), aiJson($p['helper_json'] ?? null), aiJson($p['assessor_json'] ?? null),
                   aiJson($p['validator_json'] ?? null), $verdict, $decision, $reason, $replyText,
                   $decision === 'escalate' ? ($reason !== '' ? $reason : 'Onzeker') : null,
-                  $agentId, $models, isset($p['duration_ms']) ? (int)$p['duration_ms'] : null]);
+                  $agentId, $models, isset($p['duration_ms']) ? (int)$p['duration_ms'] : null,
+                  $decision === 'escalate' && $escalationHard ? 1 : 0]);
     $evaluationId = (int)$db->lastInsertId();
 
     if ($stale) {

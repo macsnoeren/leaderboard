@@ -38,6 +38,7 @@ class GameInfo:
     logo: Optional[FileRef] = None
     finish_message: Optional[str] = None  # eindtekst (Markdown) voor teams die alles hebben opgelost
     ai_grade_without_rubric: int = 0  # spel mag de AI zonder rubric op de criteria laten beoordelen
+    ai_escalation_nonblocking: int = 0  # openstaande (zachte) escalaties blokkeren de AI niet
 
 
 @dataclass

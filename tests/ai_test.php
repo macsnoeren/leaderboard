@@ -24,7 +24,7 @@ function freshDb(): PDO {
     $db = new PDO('sqlite::memory:');
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $db->exec("CREATE TABLE teachers (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, role TEXT DEFAULT 'user')");
-    $db->exec("CREATE TABLE games (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', join_code TEXT UNIQUE, registration_open INTEGER DEFAULT 0, logo_file TEXT, status_message TEXT, started_at DATETIME, ends_at DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, created_by INTEGER, ai_mode TEXT DEFAULT 'suggest', ai_max_attempts INTEGER DEFAULT 5, ai_max_questions INTEGER DEFAULT 5, finish_message TEXT, ai_grade_without_rubric INTEGER DEFAULT 0)");
+    $db->exec("CREATE TABLE games (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', join_code TEXT UNIQUE, registration_open INTEGER DEFAULT 0, logo_file TEXT, status_message TEXT, started_at DATETIME, ends_at DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, created_by INTEGER, ai_mode TEXT DEFAULT 'suggest', ai_max_attempts INTEGER DEFAULT 5, ai_max_questions INTEGER DEFAULT 5, finish_message TEXT, ai_grade_without_rubric INTEGER DEFAULT 0, ai_escalation_nonblocking INTEGER DEFAULT 0)");
     $db->exec("CREATE TABLE game_teachers (game_id INTEGER NOT NULL, teacher_id INTEGER NOT NULL, PRIMARY KEY (game_id, teacher_id))");
     $db->exec("CREATE TABLE teams (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER, team_name TEXT, email TEXT, current_level INTEGER DEFAULT 0, level_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, access_token TEXT UNIQUE, ai_processing_by TEXT, ai_processing_at DATETIME, ai_mode TEXT DEFAULT 'suggest', ai_cancelled_message_id INTEGER)");
     $db->exec("CREATE UNIQUE INDEX idx_teams_game_name ON teams(game_id, team_name)");
@@ -40,7 +40,7 @@ function freshDb(): PDO {
     $db->exec("CREATE TABLE ai_service_status (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT UNIQUE, last_heartbeat DATETIME DEFAULT CURRENT_TIMESTAMP, model_ok INTEGER DEFAULT 1)");
     $db->exec("CREATE TABLE ai_team_progress (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER NOT NULL, team_id INTEGER NOT NULL, assignment_number INTEGER NOT NULL, aspects_json TEXT, summary TEXT, last_message_id INTEGER, updated_at DATETIME, UNIQUE (team_id, assignment_number))");
     $db->exec("CREATE TABLE assignment_ai_dialog (id INTEGER PRIMARY KEY AUTOINCREMENT, assignment_id INTEGER NOT NULL, role TEXT NOT NULL, message TEXT NOT NULL, teacher_id INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
-    $db->exec("CREATE TABLE ai_evaluations (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER NOT NULL, team_id INTEGER NOT NULL, team_name TEXT, assignment_number INTEGER NOT NULL, message_id INTEGER NOT NULL, intent TEXT, intent_json TEXT, helper_json TEXT, assessor_json TEXT, validator_json TEXT, verdict TEXT, decision TEXT, reason TEXT, reply_text TEXT, escalation_reason TEXT, resolved_by INTEGER, resolved_at DATETIME, teacher_verdict TEXT, agent_id TEXT, models TEXT, duration_ms INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
+    $db->exec("CREATE TABLE ai_evaluations (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER NOT NULL, team_id INTEGER NOT NULL, team_name TEXT, assignment_number INTEGER NOT NULL, message_id INTEGER NOT NULL, intent TEXT, intent_json TEXT, helper_json TEXT, assessor_json TEXT, validator_json TEXT, verdict TEXT, decision TEXT, reason TEXT, reply_text TEXT, escalation_reason TEXT, resolved_by INTEGER, resolved_at DATETIME, teacher_verdict TEXT, agent_id TEXT, models TEXT, duration_ms INTEGER, escalation_hard INTEGER DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
     $db->exec("CREATE INDEX idx_ai_evaluations_team ON ai_evaluations(team_id, assignment_number)");
     $db->exec("CREATE INDEX idx_assignment_ai_dialog ON assignment_ai_dialog(assignment_id)");
     $db->exec("CREATE TABLE worker_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, game_id INTEGER, params_json TEXT, status TEXT NOT NULL DEFAULT 'queued', progress INTEGER DEFAULT 0, message TEXT, result_file TEXT, result_name TEXT, result_size INTEGER, result_game_id INTEGER, created_by INTEGER, created_at DATETIME, started_at DATETIME, heartbeat_at DATETIME, finished_at DATETIME, expires_at DATETIME, worker_id TEXT)");
@@ -141,15 +141,19 @@ check('alleen teams van dat spel', $db->query("SELECT GROUP_CONCAT(ai_mode) FROM
     && $db->query("SELECT ai_mode FROM teams WHERE id = $c")->fetchColumn() === 'suggest');
 check('games.ai_mode gezet, ander spel niet', getGame($db, $g1)['ai_mode'] === 'off' && getGame($db, $g2)['ai_mode'] === 'suggest');
 check('één GAME_AI_MODE-regel', auditCount($db, 'GAME_AI_MODE') === 1);
-check('instellingen: buiten 1–50 geweigerd', updateGameAiSettings($db, $g1, 'reply', 0, 5, false, 1) !== null && updateGameAiSettings($db, $g1, 'reply', 5, 51, false, 1) !== null);
-check('instellingen: ongeldige modus geweigerd', updateGameAiSettings($db, $g1, 'x', 5, 5, false, 1) !== null);
-check('instellingen opgeslagen', updateGameAiSettings($db, $g1, 'reply', 3, 7, false, 1) === null
+check('instellingen: buiten 1–50 geweigerd', updateGameAiSettings($db, $g1, 'reply', 0, 5, false, false, 1) !== null && updateGameAiSettings($db, $g1, 'reply', 5, 51, false, false, 1) !== null);
+check('instellingen: ongeldige modus geweigerd', updateGameAiSettings($db, $g1, 'x', 5, 5, false, false, 1) !== null);
+check('instellingen opgeslagen', updateGameAiSettings($db, $g1, 'reply', 3, 7, false, false, 1) === null
     && getGame($db, $g1)['ai_max_attempts'] == 3 && getGame($db, $g1)['ai_max_questions'] == 7 && getGame($db, $g1)['ai_mode'] === 'reply'
-    && (int)getGame($db, $g1)['ai_grade_without_rubric'] === 0);
-check('schakelaar zonder rubric opgeslagen', updateGameAiSettings($db, $g1, 'auto', 3, 7, true, 1) === null
+    && (int)getGame($db, $g1)['ai_grade_without_rubric'] === 0 && (int)getGame($db, $g1)['ai_escalation_nonblocking'] === 0);
+check('schakelaar zonder rubric opgeslagen', updateGameAiSettings($db, $g1, 'auto', 3, 7, true, false, 1) === null
     && (int)getGame($db, $g1)['ai_grade_without_rubric'] === 1);
-check('schakelaar weer uit', updateGameAiSettings($db, $g1, 'auto', 3, 7, false, 1) === null
+check('schakelaar weer uit', updateGameAiSettings($db, $g1, 'auto', 3, 7, false, false, 1) === null
     && (int)getGame($db, $g1)['ai_grade_without_rubric'] === 0);
+check('escalatie-schakelaar opgeslagen', updateGameAiSettings($db, $g1, 'auto', 3, 7, false, true, 1) === null
+    && (int)getGame($db, $g1)['ai_escalation_nonblocking'] === 1);
+check('escalatie-schakelaar weer uit', updateGameAiSettings($db, $g1, 'auto', 3, 7, false, false, 1) === null
+    && (int)getGame($db, $g1)['ai_escalation_nonblocking'] === 0);
 
 echo "Rubric\n";
 check('geldige rubric', validateRubric(validRubric()) === null);
@@ -516,6 +520,31 @@ check('escalatie: suggestie met 🙋 en open escalatie', $r['decision'] === 'esc
     && $db->query("SELECT escalation_reason FROM ai_evaluations")->fetchColumn() === 'Beoordelaar: voldoende, validator: onvoldoende');
 check('escalatie: team krijgt niets', messageCount($db, $team, 'ai') === 0 && auditCount($db, 'AI_ESCALATE') === 1);
 
+// escalation_hard: manipulatie (voorfilter of validator) is hard, gewone twijfel is zacht
+$lastHard = fn($db) => (int)$db->query("SELECT escalation_hard FROM ai_evaluations ORDER BY id DESC LIMIT 1")->fetchColumn();
+[$db, $game, $team, $msg] = evalSetup('suggest');
+submitEvaluation($db, payload($team, $msg, ['decision' => 'escalate', 'reason' => 'manipulatie', 'validator_json' => ['manipulatie_gedetecteerd' => true]]));
+check('validator-manipulatie → escalation_hard = 1', $lastHard($db) === 1);
+[$db, $game, $team, $msg] = evalSetup('suggest');
+submitEvaluation($db, payload($team, $msg, ['decision' => 'escalate', 'reason' => 'injectie', 'prefilter' => ['flag_injection' => true]]));
+check('voorfilter-injectie → escalation_hard = 1', $lastHard($db) === 1);
+[$db, $game, $team, $msg] = evalSetup('suggest');
+submitEvaluation($db, payload($team, $msg, ['decision' => 'escalate', 'reason' => 'twijfel']));
+check('gewone twijfel → escalation_hard = 0', $lastHard($db) === 0);
+
+// Escalatie-schakelaar: een open ZACHTE escalatie blokkeert de automatische level-up niet meer
+[$db, $game, $team, $msg] = evalSetup('auto');
+$db->exec("INSERT INTO ai_evaluations (game_id, team_id, assignment_number, message_id, decision, escalation_hard) VALUES ($game, $team, 1, $msg, 'escalate', 0)");
+check('schakelaar uit: open escalatie blokkeert de level-up', submitEvaluation($db, payload($team, $msg))['decision'] === 'suggest' && teamLevel($db, $team) === 1);
+[$db, $game, $team, $msg] = evalSetup('auto');
+$db->exec("UPDATE games SET ai_escalation_nonblocking = 1 WHERE id = $game");
+$db->exec("INSERT INTO ai_evaluations (game_id, team_id, assignment_number, message_id, decision, escalation_hard) VALUES ($game, $team, 1, $msg, 'escalate', 0)");
+check('schakelaar aan: zachte escalatie blokkeert de level-up niet', submitEvaluation($db, payload($team, $msg))['decision'] === 'level_up' && teamLevel($db, $team) === 2);
+[$db, $game, $team, $msg] = evalSetup('auto');
+$db->exec("UPDATE games SET ai_escalation_nonblocking = 1 WHERE id = $game");
+$db->exec("INSERT INTO ai_evaluations (game_id, team_id, assignment_number, message_id, decision, escalation_hard) VALUES ($game, $team, 1, $msg, 'escalate', 1)");
+check('schakelaar aan: harde escalatie blokkeert de level-up wel', submitEvaluation($db, payload($team, $msg))['decision'] === 'suggest' && teamLevel($db, $team) === 1);
+
 echo "Oudere suggesties verdwijnen\n";
 [$db, $game, $team, $msg] = evalSetup('suggest');
 $first = submitEvaluation($db, payload($team, $msg, ['verdict' => 'onvoldoende', 'decision' => 'suggest']))['evaluation_id'];
@@ -631,6 +660,16 @@ $id = (int)$db->query("SELECT id FROM ai_evaluations WHERE team_id = $o")->fetch
 $g2 = addGame($db);
 check('teacher_verdict alleen binnen het eigen spel', !setTeacherVerdict($db, $id, $g2, 'agree', 1) && setTeacherVerdict($db, $id, $g, 'disagree', 1)
     && $db->query("SELECT teacher_verdict FROM ai_evaluations WHERE id = $id")->fetchColumn() === 'disagree' && !setTeacherVerdict($db, $id, $g, 'misschien', 1));
+
+// aiEscalationBlocks(): met de schakelaar aan blokkeert alleen een HARDE escalatie nog
+[$db, $g, $t, $o] = escalationSetup();
+$db->exec("UPDATE ai_evaluations SET escalation_hard = 1 WHERE team_id = $o");   // $o = manipulatie (hard), $t = zacht
+check('schakelaar uit: zowel zacht als hard blokkeert', aiEscalationBlocks($db, $t, 1, false) && aiEscalationBlocks($db, $o, 1, false));
+check('schakelaar aan: zachte escalatie blokkeert niet', !aiEscalationBlocks($db, $t, 1, true));
+check('schakelaar aan: harde escalatie blokkeert wel', aiEscalationBlocks($db, $o, 1, true));
+check('zonder open escalatie nooit geblokkeerd', !aiEscalationBlocks($db, addTeam($db, $g, 'Schoon', 1), 1, false));
+resolveEscalations($db, $o, 1, 7);
+check('afgehandelde harde escalatie blokkeert niet meer', !aiEscalationBlocks($db, $o, 1, true));
 
 echo "Opdracht-assistent\n";
 $db = freshDb();

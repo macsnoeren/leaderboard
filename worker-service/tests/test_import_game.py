@@ -100,8 +100,9 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(names, ["Bewijsstuk sleutel.pdf", None])
         finish = self.conn.execute("SELECT finish_message FROM games WHERE id = ?", (game_id,)).fetchone()[0]
         self.assertEqual(finish, "***GEFELICITEERD!***\n\nDe zaak is opgelost.")
-        # De spelschakelaar "zonder rubric op de criteria" overleeft export en import
+        # De spelschakelaars overleven export en import
         self.assertEqual(self.conn.execute("SELECT ai_grade_without_rubric FROM games WHERE id = ?", (game_id,)).fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT ai_escalation_nonblocking FROM games WHERE id = ?", (game_id,)).fetchone()[0], 1)
 
     def test_finish_message_optional_and_capped(self):
         for value, expected in ((None, None), ("   ", None), (["geen tekst"], None), ("x" * 6000, "x" * 5000)):

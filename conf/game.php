@@ -973,10 +973,10 @@ function copyGame(PDO $db, int $fromGame, string $name, ?int $userId, ?string $h
     $db->beginTransaction();
     $files = [];
     try {
-        $db->prepare("INSERT INTO games (name, status, join_code, registration_open, logo_file, created_at, created_by, ai_mode, ai_max_attempts, ai_max_questions, finish_message, ai_grade_without_rubric)
-                      VALUES (?, 'draft', ?, 0, NULL, datetime('now'), ?, ?, ?, ?, ?, ?)")
+        $db->prepare("INSERT INTO games (name, status, join_code, registration_open, logo_file, created_at, created_by, ai_mode, ai_max_attempts, ai_max_questions, finish_message, ai_grade_without_rubric, ai_escalation_nonblocking)
+                      VALUES (?, 'draft', ?, 0, NULL, datetime('now'), ?, ?, ?, ?, ?, ?, ?)")
            ->execute([$name, generateJoinCode($db), $userId, $source['ai_mode'] ?? 'suggest', (int)($source['ai_max_attempts'] ?? 5),
-                      (int)($source['ai_max_questions'] ?? 5), $source['finish_message'] ?? null, (int)($source['ai_grade_without_rubric'] ?? 0)]);
+                      (int)($source['ai_max_questions'] ?? 5), $source['finish_message'] ?? null, (int)($source['ai_grade_without_rubric'] ?? 0), (int)($source['ai_escalation_nonblocking'] ?? 0)]);
         $newId = (int)$db->lastInsertId();
 
         // Een geüpload logo krijgt een eigen kopie (deleteGame() gooit het weg); een meegeleverd logo (images/…) blijft gedeeld

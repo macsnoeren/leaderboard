@@ -278,6 +278,7 @@ include 'admin_header.php';
         <div class="card-title"><?= icon('hand') ?>Operator nodig</div>
         <p>Twijfelt de AI, dan zie je “Operator nodig” op het dashboard, in de zijbalk en bij het team in <a href="messages.php">Berichten</a>, met het voorlopige oordeel en de reden. Het team krijgt niets, en zolang de melding openstaat stuurt de AI dat team niets en zet ze geen level.</p>
         <p>De melding is afgehandeld zodra jij het team antwoordt, het level verandert, of je een van de knoppen bij de melding gebruikt: <em>Eens → level up</em>, <em>Eens → reactie sturen</em>, <em>Oneens → zelf antwoorden</em> of <em>Afgehandeld</em>.</p>
+        <p>Wil je niet dat één openstaande melding de AI voor dat team bevriest? Zet dan in <a href="game.php">Spelinstellingen</a> de schakelaar <em>Escalaties blokkeren de AI niet</em> aan. Gewone twijfel-escalaties blijven dan wél in het <a href="ai_log.php">AI-logboek</a> staan om later na te kijken, maar de AI gaat door met automatisch beoordelen en levelen. Alleen bij mogelijke <strong>manipulatie of misleiding</strong> stopt de AI altijd, ook met die schakelaar aan.</p>
     </section>
 
     <section class="card" id="controle">

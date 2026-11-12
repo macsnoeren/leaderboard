@@ -262,6 +262,17 @@ try {
         $db->exec("ALTER TABLE games ADD COLUMN ai_grade_without_rubric INTEGER DEFAULT 0");
     } catch (PDOException $e) {}
 
+    // 27. Spel mag openstaande escalaties de AI NIET laten blokkeren (Spelinstellingen). Standaard uit (een
+    //     escalatie bevriest de AI tot een operator hem afhandelt). Aan: alleen een HARDE escalatie (mogelijke
+    //     manipulatie/misleiding, escalation_hard = 1) blokkeert nog; gewone twijfel-escalaties blijven in het
+    //     logboek staan, maar de AI gaat door met automatisch beoordelen en levelen.
+    try {
+        $db->exec("ALTER TABLE games ADD COLUMN ai_escalation_nonblocking INTEGER DEFAULT 0");
+    } catch (PDOException $e) {}
+    try {
+        $db->exec("ALTER TABLE ai_evaluations ADD COLUMN escalation_hard INTEGER DEFAULT 0");
+    } catch (PDOException $e) {}
+
     echo "Migratie succesvol uitgevoerd.\n";
 } catch (PDOException $e) {
     echo "Migratie mislukt: " . $e->getMessage() . "\n";

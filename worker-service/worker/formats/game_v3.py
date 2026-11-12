@@ -67,6 +67,7 @@ def read_v3(manifest, reader):
         logo=logo,
         finish_message=_finish_message(g.get("finish_message")),
         ai_grade_without_rubric=1 if g.get("ai_grade_without_rubric") in (1, "1", True) else 0,
+        ai_escalation_nonblocking=1 if g.get("ai_escalation_nonblocking") in (1, "1", True) else 0,
     )
     raw = manifest.get("assignments")
     if not isinstance(raw, list) or not all(isinstance(a, dict) for a in raw):
