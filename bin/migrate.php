@@ -262,16 +262,52 @@ try {
         $db->exec("ALTER TABLE games ADD COLUMN ai_grade_without_rubric INTEGER DEFAULT 0");
     } catch (PDOException $e) {}
 
-    // 27. Spel mag openstaande escalaties de AI NIET laten blokkeren (Spelinstellingen). Standaard uit (een
-    //     escalatie bevriest de AI tot een operator hem afhandelt). Aan: alleen een HARDE escalatie (mogelijke
-    //     manipulatie/misleiding, escalation_hard = 1) blokkeert nog; gewone twijfel-escalaties blijven in het
-    //     logboek staan, maar de AI gaat door met automatisch beoordelen en levelen.
+    // 27. Spelschakelaar "AI beslist zelf" (Spelinstellingen; de kolom heet nog naar de eerste, beperktere
+    //     betekenis "escalaties blokkeren niet"). Standaard uit: twijfel is een escalatie die de AI voor dat team
+    //     bevriest tot een operator hem afhandelt. Aan: de agent escaleert in reply/auto niet meer, beslist op
+    //     het oordeel (voldoende/goed = level-up) en markeert twijfel met needs_review (stap 28); manipulatie
+    //     krijgt een vaste afwijzing naar het team. escalation_hard = 1 markeert een beoordeling waarbij het
+    //     voorfilter of de validator manipulatie zag (zichtbaar in het logboek, nooit een level-up).
     try {
         $db->exec("ALTER TABLE games ADD COLUMN ai_escalation_nonblocking INTEGER DEFAULT 0");
     } catch (PDOException $e) {}
     try {
         $db->exec("ALTER TABLE ai_evaluations ADD COLUMN escalation_hard INTEGER DEFAULT 0");
     } catch (PDOException $e) {}
+
+    // 28. Nakijken achteraf: de AI ging door (reactie of level-up) waar ze zonder "AI beslist zelf" een operator
+    //     had gevraagd. ai_log.php filtert erop; "AI had gelijk/ongelijk" (teacher_verdict) is het nakijken.
+    try {
+        $db->exec("ALTER TABLE ai_evaluations ADD COLUMN needs_review INTEGER DEFAULT 0");
+    } catch (PDOException $e) {}
+
+    // 29. AI-fout (model niet bereikbaar, ongeldige uitvoer, crash in de agent) los bij de beoordeling, zodat de
+    //     operator hem altijd ziet: tegel "AI-fout" op het dashboard en filter in ai_log.php (countAiErrors()).
+    //     Met "AI beslist zelf" kreeg het team alleen ERROR_TEXT en zou de fout anders in Nakijken verdwijnen.
+    try {
+        $db->exec("ALTER TABLE ai_evaluations ADD COLUMN ai_error TEXT");
+    } catch (PDOException $e) {}
+
+    // 30. AI-leerronde (agentic-service/README.md, "AI-leerronde"): leren van het AI-logboek.
+    //     - ai_evaluations: de reden en notitie bij "AI had ongelijk" (teacher_verdict_reason, _note), met welke
+    //       rubric (rubric_hash, sha256 van de genormaliseerde rubric) en welke prompts (agent_version) de AI
+    //       beoordeelde. Oude rijen houden NULL: de leerronde telt ze dan als "rubric onbekend".
+    //     - ai_rubric_versions: elke opgeslagen rubric, met bron (operator, assistent, leerronde, kopie).
+    //     - assignments.ai_rubric_proposal: een voorstel van de leerronde (JSON), los van de rubric in gebruik,
+    //       zodat een lopend spel pas verandert als een operator het overneemt.
+    //     - assignment_ai_dialog.kind ('design' of 'learn') en job_id: vragen van de leerronde staan in dezelfde
+    //       tabel als die van de opdracht-assistent, maar gaan nooit als verduidelijking naar de beoordelaar.
+    //       Bestaande rijen krijgen 'design' via de constante default.
+    foreach (['ai_evaluations ADD COLUMN teacher_verdict_reason TEXT', 'ai_evaluations ADD COLUMN teacher_verdict_note TEXT',
+              'ai_evaluations ADD COLUMN rubric_hash TEXT', 'ai_evaluations ADD COLUMN agent_version TEXT',
+              'assignments ADD COLUMN ai_rubric_proposal TEXT',
+              "assignment_ai_dialog ADD COLUMN kind TEXT DEFAULT 'design'", 'assignment_ai_dialog ADD COLUMN job_id INTEGER'] as $column) {
+        try {
+            $db->exec("ALTER TABLE $column");
+        } catch (PDOException $e) {}
+    }
+    $db->exec("CREATE TABLE IF NOT EXISTS ai_rubric_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER NOT NULL, assignment_id INTEGER NOT NULL, hash TEXT NOT NULL, rubric_json TEXT NOT NULL, source TEXT NOT NULL, job_id INTEGER, created_by INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
+    $db->exec("CREATE INDEX IF NOT EXISTS idx_ai_rubric_versions ON ai_rubric_versions(assignment_id, id)");
 
     echo "Migratie succesvol uitgevoerd.\n";
 } catch (PDOException $e) {

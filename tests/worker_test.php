@@ -82,6 +82,15 @@ check('jobsForUser docent: alleen spel 1, geen beheertaken', array_column(jobsFo
 check('jobsForUser docent zonder toegang: niets', jobsForUser($db, $ander, 1) === []);
 check('jobsForUser admin: spel 1 plus taken zonder spel', array_map('intval', array_column(jobsForUser($db, $admin, 1), 'id')) === [$import, $backup, $export]);
 check('jobResultPath weigert ..', jobResultPath(['result_file' => '../etc/passwd']) === null);
+$learn = enqueueJob($db, 'ai_learn', 1, ['game_id' => 1, 'assignments' => [2]], 2);
+check('AI-leerronde: audit AI_LEARN_CREATE', (int)$db->query("SELECT COUNT(*) FROM audit_logs WHERE event_type = 'AI_LEARN_CREATE'")->fetchColumn() === 1);
+$db->exec("UPDATE worker_jobs SET status = 'done', result_file = 'jobs/$learn/ai-leerronde.html' WHERE id = $learn");
+$learnRow = $db->query("SELECT * FROM worker_jobs WHERE id = $learn")->fetch(PDO::FETCH_ASSOC);
+check('rapport van een leerronde: operator van het spel mag downloaden', jobDownloadAllowed($db, $learnRow, $docent));
+check('rapport van een leerronde: operator van een ander spel niet', !jobDownloadAllowed($db, $learnRow, $ander));
+check('leerronde is een taak van de AI-agent', hasPendingJobs([['type' => 'ai_learn', 'status' => 'queued']], true)
+    && !hasPendingJobs([['type' => 'ai_learn', 'status' => 'queued']], false));
+check('omschrijving van een leerronde', jobDescription($learnRow) === 'Opdracht 2' && jobDescription(['type' => 'ai_learn', 'params_json' => '{}']) === 'Alle opdrachten');
 
 echo "cancelJob\n";
 $db = freshDb();

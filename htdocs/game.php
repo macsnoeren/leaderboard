@@ -160,6 +160,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             flash('success', 'De AI-replay staat in de wachtrij. De AI-agent doet hem tussen de echte teamberichten door; zodra het rapport klaar is, kun je het hier downloaden.');
             redirect('jobs.php');
 
+        case 'ai_learn':
+            // AI-leerronde: de AI-agent leest de oordelen van operators en stelt per opdracht een aanpassing van de rubric
+            // voor (of een eerste rubric). Het rapport komt bij Taken, de voorstellen bij de opdracht in Opdrachten.
+            $result = enqueueAiLearn($db, $game, array_map('intval', (array)($_POST['assignments'] ?? [])), $userId);
+            if (is_string($result)) {
+                flash('error', $result);
+                break;
+            }
+            flash('success', 'De AI-leerronde staat in de wachtrij. De AI-agent doet haar tussen de echte teamberichten door. Het rapport komt hier; voorstellen en vragen zie je daarna bij de opdracht in Opdrachten.');
+            redirect('jobs.php');
+
         case 'delete_game':
             // Alleen beheerders: zij maken spellen aan (games.php), dus zij verwijderen ze ook
             if ($user['role'] !== 'admin') {
@@ -205,6 +216,13 @@ $stmt = $db->prepare("SELECT t.id, t.team_name, t.current_level, COUNT(tm.id) AS
     JOIN team_messages tm ON tm.team_id = t.id AND tm.sender = 'team' WHERE t.game_id = ? GROUP BY t.id ORDER BY t.team_name COLLATE NOCASE");
 $stmt->execute([$gameId]);
 $replayTeams = $stmt->fetchAll(PDO::FETCH_ASSOC);
+// Opdrachten met hoeveel AI-beoordelingen en hoeveel oordelen van een operator, voor de AI-leerronde
+$stmt = $db->prepare("SELECT a.assignment_number, a.title, a.ai_rubric_status,
+        (SELECT COUNT(*) FROM ai_evaluations e WHERE e.game_id = a.game_id AND e.assignment_number = a.assignment_number AND e.decision NOT IN ('stale', 'ignored')) AS evaluated,
+        (SELECT COUNT(*) FROM ai_evaluations e WHERE e.game_id = a.game_id AND e.assignment_number = a.assignment_number AND e.teacher_verdict IS NOT NULL) AS marked
+    FROM assignments a WHERE a.game_id = ? ORDER BY a.assignment_number");
+$stmt->execute([$gameId]);
+$learnAssignments = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
 $statusForms = [
     'start' => ['play', 'Start', 'btn-primary', 'Bericht bij de start (optioneel)', 'Het spel starten? Alle ' . $teamCount . ' teams gaan tegelijk naar level 1.'],
@@ -358,8 +376,8 @@ include 'admin_header.php';
                     </label>
                     <label class="check field">
                         <input type="checkbox" name="ai_escalation_nonblocking" value="1" <?= (int)($game['ai_escalation_nonblocking'] ?? 0) === 1 ? 'checked' : '' ?>>
-                        <span>Escalaties blokkeren de AI niet<br>
-                            <span class="muted small">Normaal bevriest een "Operator nodig"-melding de AI voor dat team tot je hem afhandelt. Met deze schakelaar blijven gewone twijfel-escalaties alleen in het <a href="ai_log.php">AI-logboek</a> staan om later na te kijken, en gaat de AI door met automatisch beoordelen en levelen. Bij mogelijke <strong>manipulatie of misleiding</strong> stopt de AI altijd wél.</span>
+                        <span>AI beslist zelf (geen operator nodig)<br>
+                            <span class="muted small">Normaal vraagt de AI bij twijfel een operator ("Operator nodig") en doet ze voor dat team niets tot je hebt gekeken. Met deze schakelaar beslist ze in de modi <em>Antwoorden</em> en <em>Automatisch</em> altijd zelf op haar oordeel: voldoende of goed is in <em>Automatisch</em> een level-up, onvoldoende een reactie, en een poging om de beoordeling te beïnvloeden krijgt een afwijzing naar het team. Alles waar ze normaal een operator bij had gehaald staat achteraf als <strong>Nakijken</strong> in het <a href="ai_log.php?review=1">AI-logboek</a>.</span>
                         </span>
                     </label>
                     <button type="submit" class="btn btn-primary"><?= icon('save') ?>Opslaan</button>
@@ -452,6 +470,32 @@ include 'admin_header.php';
                         <span>Laat de opdracht-assistent eerst een nieuwe rubric voorstellen en test daarmee (alleen voor deze replay; de opdrachten veranderen niet)</span>
                     </label>
                     <button type="submit" class="btn btn-secondary"><?= icon('play') ?>Replay starten</button>
+                </form>
+                <?php endif; ?>
+            </div>
+
+            <div class="card" id="leerronde">
+                <div class="card-header">
+                    <div class="card-title"><?= icon('trending-up') ?>AI-leerronde</div>
+                    <a href="ai_uitleg.php#leerronde" class="btn btn-sm btn-ghost"><?= icon('info') ?>Uitleg</a>
+                </div>
+                <p class="text-sm" style="margin-bottom: 12px;">De AI leest waar operators het oneens waren met haar beoordeling (doorgezet, teruggezet, <em>AI had ongelijk</em> in het AI-logboek) en stelt per opdracht een aanpassing van de rubric voor, of een eerste rubric. Elk voorstel wordt eerst gemeten naast de huidige rubric. Je krijgt een rapport bij Taken; een voorstel neem je over of verwerp je bij de opdracht. Er verandert niets aan het spel zonder die klik.</p>
+                <?php if (!$learnAssignments): ?>
+                    <p class="muted small">Dit spel heeft nog geen opdrachten.</p>
+                <?php else: ?>
+                <form method="POST">
+                    <?= csrfField() ?>
+                    <input type="hidden" name="action" value="ai_learn">
+                    <fieldset class="replay-teams">
+                        <legend class="section-label">Opdrachten (niets aangevinkt = alle)</legend>
+                        <?php foreach ($learnAssignments as $a): ?>
+                            <label class="check">
+                                <input type="checkbox" name="assignments[]" value="<?= (int)$a['assignment_number'] ?>">
+                                <span><?= (int)$a['assignment_number'] ?>. <?= htmlspecialchars((string)$a['title']) ?> <span class="muted small">— <?= (int)$a['evaluated'] ?> beoordeeld, <?= (int)$a['marked'] ?> met een oordeel van een operator<?= ($a['ai_rubric_status'] ?: 'none') === 'none' ? ', geen rubric' : '' ?></span></span>
+                            </label>
+                        <?php endforeach; ?>
+                    </fieldset>
+                    <button type="submit" class="btn btn-secondary"><?= icon('play') ?>Leerronde starten</button>
                 </form>
                 <?php endif; ?>
             </div>

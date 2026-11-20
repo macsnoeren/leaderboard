@@ -45,6 +45,12 @@ if (isset($_GET['ajax_escalations'])) {
     exit;
 }
 
+// AJAX endpoint voor de tegel "AI-fout": beoordelingen waarbij de AI zelf stukging en die nog niemand zag
+if (isset($_GET['ajax_ai_errors'])) {
+    echo countAiErrors($db, $gameId);
+    exit;
+}
+
 // AJAX endpoint voor de tegel "Wacht op AI": wachtrij en reactietijd van de AI in dit spel
 if (isset($_GET['ajax_ai_queue'])) {
     header('Content-Type: application/json');
@@ -183,6 +189,13 @@ function teamMenuItem(string $action, int $teamId, string $iconName, string $lab
 }
 
 $escalationCount = count($escalations);
+// Tegel "Nakijken": beoordelingen waarbij de AI zelf doorging ("AI beslist zelf"); alleen als het spel die
+// schakelaar heeft of er nog iets staat (bijv. van toen hij aan stond)
+$reviewCount = countNeedsReview($db, $gameId);
+$showReview = $reviewCount > 0 || (int)($game['ai_escalation_nonblocking'] ?? 0) === 1;
+// Tegel "AI-fout": de AI zelf ging stuk (model, agent) en niemand heeft het nog gezien. Altijd aanwezig (ook op 0)
+// zodat admin_footer.php hem live kan bijwerken; met "AI beslist zelf" is dit de enige plek waar de operator het ziet.
+$aiErrorCount = countAiErrors($db, $gameId);
 $pageTitle = 'Dashboard';
 $extraCSS = '<style>
     .team-cell { display: flex; flex-direction: column; gap: 3px; min-width: 180px; }
@@ -236,6 +249,18 @@ include 'admin_header.php';
                 <div class="stat-value" id="escalation-stat"><?= $escalationCount ?></div>
                 <div class="stat-hint">Teams die op een operator wachten</div>
             </div>
+            <div class="stat<?= $aiErrorCount > 0 ? ' is-warning' : '' ?>" id="ai-error-tile" title="Beoordelingen waarbij de AI zelf stukging (model niet bereikbaar, ongeldige uitvoer, fout in de agent) en die nog niemand heeft afgehandeld of nagekeken. Het team kreeg met AI beslist zelf alleen de vraag het bericht opnieuw te sturen.">
+                <div class="stat-label"><?= icon('alert') ?>AI-fout</div>
+                <div class="stat-value" id="ai-error-stat"><?= $aiErrorCount ?></div>
+                <div class="stat-hint"><a href="ai_log.php?fout=1">De AI zelf ging stuk</a></div>
+            </div>
+            <?php if ($showReview): ?>
+            <div class="stat<?= $reviewCount > 0 ? ' is-warning' : '' ?>" title="Beoordelingen waarbij de AI zelf doorging waar ze normaal een operator had gevraagd (schakelaar AI beslist zelf). Markeren met AI had gelijk/ongelijk is het nakijken.">
+                <div class="stat-label"><?= icon('search') ?>Nakijken</div>
+                <div class="stat-value"><?= $reviewCount ?></div>
+                <div class="stat-hint"><a href="ai_log.php?review=1">AI besliste zelf ondanks twijfel</a></div>
+            </div>
+            <?php endif; ?>
             <?php if ($aiQueue): ?>
             <div class="stat<?= $aiQueue['warning'] ? ' is-warning' : '' ?>" id="ai-queue" title="Teams waarvan het laatste bericht op de AI wacht. Reactietijd: van teambericht tot beoordeling, inclusief wachten; verwerking: hoe lang de agent er zelf mee bezig was.">
                 <div class="stat-label"><?= icon('bot') ?>Wacht op AI</div>

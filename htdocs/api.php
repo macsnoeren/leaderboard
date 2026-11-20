@@ -116,6 +116,32 @@ if ($method === 'POST' && $action === 'submit_replay') {
     respond($status, $status === 200 ? ['status' => 'success'] + $result : $result);
 }
 
+// AI-leerronde (agentic-service/README.md, "AI-leerronde"): zelfde vorm als de replay. submit_learn neemt naast
+// html of error de voorstellen (proposals) en de vragen (questions) aan; de server controleert ze opnieuw.
+if ($method === 'POST' && $action === 'claim_learn') {
+    $input = jsonInput();
+    $agentId = trim((string)($input['agent_id'] ?? ''));
+    if ($agentId === '') {
+        respond(400, ['error' => 'agent_id ontbreekt']);
+    }
+    respond(200, ['job' => claimAiLearn($db, $agentId)]);
+}
+
+if ($method === 'POST' && $action === 'learn_progress') {
+    $input = jsonInput();
+    $ok = updateAiLearnProgress($db, (int)($input['job_id'] ?? 0), trim((string)($input['agent_id'] ?? '')),
+        (int)($input['progress'] ?? 0), (string)($input['message'] ?? ''));
+    respond($ok ? 200 : 409, $ok ? ['status' => 'success'] : ['error' => 'Deze leerronde is niet (meer) van deze agent']);
+}
+
+if ($method === 'POST' && $action === 'submit_learn') {
+    $input = jsonInput();
+    $result = finishAiLearn($db, (int)($input['job_id'] ?? 0), trim((string)($input['agent_id'] ?? '')), $input);
+    $status = $result['status'];
+    unset($result['status']);
+    respond($status, $status === 200 ? ['status' => 'success'] + $result : $result);
+}
+
 // Heartbeat van de agent, met model_ok: lukte de laatste modelaanroep?
 if ($method === 'POST' && $action === 'heartbeat') {
     $input = jsonInput();

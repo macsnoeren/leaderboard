@@ -86,6 +86,15 @@ class DbTest(unittest.TestCase):
         self.assertEqual(db.fail_orphans(self.conn), 0)
         self.assertEqual(db.get_job(self.conn, replay)["status"], "running")
 
+    def test_ai_learn_is_left_to_the_agent(self):
+        # Een AI-leerronde is net als een replay een taak van de AI-agent
+        db.create_job(self.conn, "ai_learn", {"assignments": []}, game_id=1)
+        self.assertIsNone(db.claim_next(self.conn, "w1"))
+        learn = db.create_job(self.conn, "ai_learn", {}, game_id=1, status="running")
+        self.conn.execute("UPDATE worker_jobs SET heartbeat_at = datetime('now', '-11 minutes') WHERE id = ?", (learn,))
+        self.assertEqual(db.fail_orphans(self.conn), 0)
+        self.assertEqual(db.get_job(self.conn, learn)["status"], "running")
+
     def test_orphans(self):
         old = db.create_job(self.conn, "report", {}, game_id=1, status="running")
         recent = db.create_job(self.conn, "report", {}, game_id=1, status="running")

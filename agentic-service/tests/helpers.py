@@ -69,6 +69,7 @@ SCHEMA_NAMES = {
     id(schemas.VALIDATOR_ANSWER): "validator_answer",
     id(schemas.VALIDATOR_QUESTION): "validator_question",
     id(schemas.DESIGNER): "designer",
+    id(schemas.LEARNER): "learner",
 }
 
 

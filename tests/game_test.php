@@ -23,7 +23,7 @@ function freshDb(): PDO {
     $db->exec("CREATE TABLE game_teachers (game_id INTEGER NOT NULL, teacher_id INTEGER NOT NULL, PRIMARY KEY (game_id, teacher_id))");
     $db->exec("CREATE TABLE teams (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER, team_name TEXT, email TEXT, current_level INTEGER DEFAULT 0, level_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, access_token TEXT UNIQUE, ai_processing_by TEXT, ai_processing_at DATETIME, ai_mode TEXT DEFAULT 'suggest')");
     $db->exec("CREATE UNIQUE INDEX idx_teams_game_name ON teams(game_id, team_name)");
-    $db->exec("CREATE TABLE assignments (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER, assignment_number INTEGER, title TEXT, description TEXT, instruction TEXT, criteria TEXT, time_limit INTEGER, artifact_file TEXT, artifact_name TEXT, ai_rubric TEXT, ai_rubric_status TEXT DEFAULT 'none', ai_design_status TEXT DEFAULT 'idle', ai_design_round INTEGER DEFAULT 0, ai_auto_allowed INTEGER DEFAULT 1, ai_processing_by TEXT, ai_processing_at DATETIME)");
+    $db->exec("CREATE TABLE assignments (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER, assignment_number INTEGER, title TEXT, description TEXT, instruction TEXT, criteria TEXT, time_limit INTEGER, artifact_file TEXT, artifact_name TEXT, ai_rubric TEXT, ai_rubric_status TEXT DEFAULT 'none', ai_design_status TEXT DEFAULT 'idle', ai_design_round INTEGER DEFAULT 0, ai_auto_allowed INTEGER DEFAULT 1, ai_processing_by TEXT, ai_processing_at DATETIME, ai_rubric_proposal TEXT)");
     $db->exec("CREATE UNIQUE INDEX idx_assignments_game_number ON assignments(game_id, assignment_number)");
     $db->exec("CREATE TABLE completed_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER, team_id INTEGER, team_name TEXT, assignment_number INTEGER, chat_history TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, leveled_by INTEGER, leveled_by_name TEXT, ai_evaluation_id INTEGER, accepted_message_id INTEGER, accepted_answer TEXT, level_started_at DATETIME)");
     $db->exec("CREATE TABLE team_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, team_id INTEGER, assignment_number INTEGER, sender TEXT, message TEXT, is_read INTEGER DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, ai_evaluation_id INTEGER)");
@@ -32,9 +32,10 @@ function freshDb(): PDO {
     $db->exec("CREATE TABLE announcements (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER NOT NULL, team_id INTEGER, message TEXT NOT NULL, created_by INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
     $db->exec("CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, event_type TEXT, description TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
     $db->exec("CREATE TABLE ai_team_progress (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER NOT NULL, team_id INTEGER NOT NULL, assignment_number INTEGER NOT NULL, aspects_json TEXT, summary TEXT, last_message_id INTEGER, updated_at DATETIME, UNIQUE (team_id, assignment_number))");
-    $db->exec("CREATE TABLE assignment_ai_dialog (id INTEGER PRIMARY KEY AUTOINCREMENT, assignment_id INTEGER NOT NULL, role TEXT NOT NULL, message TEXT NOT NULL, teacher_id INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
+    $db->exec("CREATE TABLE assignment_ai_dialog (id INTEGER PRIMARY KEY AUTOINCREMENT, assignment_id INTEGER NOT NULL, role TEXT NOT NULL, message TEXT NOT NULL, teacher_id INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, kind TEXT DEFAULT 'design', job_id INTEGER)");
     $db->exec("CREATE TABLE worker_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, game_id INTEGER, params_json TEXT, status TEXT NOT NULL DEFAULT 'queued', progress INTEGER DEFAULT 0, message TEXT, result_file TEXT, result_name TEXT, result_size INTEGER, result_game_id INTEGER, created_by INTEGER, created_at DATETIME, started_at DATETIME, heartbeat_at DATETIME, finished_at DATETIME, expires_at DATETIME, worker_id TEXT)");
-    $db->exec("CREATE TABLE ai_evaluations (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER NOT NULL, team_id INTEGER NOT NULL, team_name TEXT, assignment_number INTEGER NOT NULL, message_id INTEGER NOT NULL, intent TEXT, intent_json TEXT, helper_json TEXT, assessor_json TEXT, validator_json TEXT, verdict TEXT, decision TEXT, reason TEXT, reply_text TEXT, escalation_reason TEXT, resolved_by INTEGER, resolved_at DATETIME, teacher_verdict TEXT, agent_id TEXT, models TEXT, duration_ms INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
+    $db->exec("CREATE TABLE ai_evaluations (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER NOT NULL, team_id INTEGER NOT NULL, team_name TEXT, assignment_number INTEGER NOT NULL, message_id INTEGER NOT NULL, intent TEXT, intent_json TEXT, helper_json TEXT, assessor_json TEXT, validator_json TEXT, verdict TEXT, decision TEXT, reason TEXT, reply_text TEXT, escalation_reason TEXT, resolved_by INTEGER, resolved_at DATETIME, teacher_verdict TEXT, agent_id TEXT, models TEXT, duration_ms INTEGER, escalation_hard INTEGER DEFAULT 0, needs_review INTEGER DEFAULT 0, ai_error TEXT, teacher_verdict_reason TEXT, teacher_verdict_note TEXT, rubric_hash TEXT, agent_version TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
+    $db->exec("CREATE TABLE ai_rubric_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, game_id INTEGER NOT NULL, assignment_id INTEGER NOT NULL, hash TEXT NOT NULL, rubric_json TEXT NOT NULL, source TEXT NOT NULL, job_id INTEGER, created_by INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
     return $db;
 }
 
@@ -324,9 +325,14 @@ check('ontbrekend bestand: geen bijlage en geen naam', $db->query("SELECT COALES
 check('origineel blijft na verwijderen van de kopie', is_file("$dir/artifacts/bron.pdf"));
 check('kopie naar zichzelf doet niets', copyAssignments($db, $from, $from, 1, $dir) === 0);
 $rubric = json_encode(['kern' => 'Dader', 'aspecten' => [['naam' => 'Dader', 'verplicht' => true, 'onvoldoende' => 'a', 'voldoende' => 'b', 'goed' => 'c']]]);
-$db->prepare("UPDATE assignments SET ai_rubric = ?, ai_rubric_status = 'approved', ai_auto_allowed = 0 WHERE game_id = ? AND assignment_number = 2")->execute([$rubric, $from]);
+$db->prepare("UPDATE assignments SET ai_rubric = ?, ai_rubric_status = 'approved', ai_auto_allowed = 0, ai_rubric_proposal = '{\"job_id\": 1}' WHERE game_id = ? AND assignment_number = 2")->execute([$rubric, $from]);
 $rubricTarget = addGame($db);
 copyAssignments($db, $from, $rubricTarget, 1, $dir);
+$versions = $db->query("SELECT a.assignment_number, COUNT(v.id) FROM assignments a LEFT JOIN ai_rubric_versions v ON v.assignment_id = a.id
+    WHERE a.game_id = $rubricTarget GROUP BY a.id ORDER BY a.assignment_number")->fetchAll(PDO::FETCH_KEY_PAIR);
+check('kopie: per opdracht met rubric precies één versie (bron kopie), zonder rubric geen', array_map('intval', $versions) === [1 => 0, 2 => 1, 3 => 0]
+    && $db->query("SELECT v.source FROM ai_rubric_versions v JOIN assignments a ON a.id = v.assignment_id WHERE a.game_id = $rubricTarget")->fetchColumn() === 'kopie');
+check('kopie neemt geen rubric-voorstel mee', $db->query("SELECT COUNT(*) FROM assignments WHERE game_id = $rubricTarget AND ai_rubric_proposal IS NOT NULL")->fetchColumn() == 0);
 $copied = $db->query("SELECT ai_rubric, ai_rubric_status, ai_auto_allowed, ai_design_status FROM assignments WHERE game_id = $rubricTarget AND assignment_number = 2")->fetch(PDO::FETCH_ASSOC);
 check('kopie neemt rubric, status en ai_auto_allowed mee', $copied['ai_rubric'] === $rubric && $copied['ai_rubric_status'] === 'approved' && (int)$copied['ai_auto_allowed'] === 0);
 check('kopie zonder rubric: status none en auto_allowed 1', $db->query("SELECT ai_rubric_status || '/' || ai_auto_allowed FROM assignments WHERE game_id = $rubricTarget AND assignment_number = 1")->fetchColumn() === 'none/1');
@@ -482,9 +488,12 @@ $game = addGame($db);
 addAssignments($db, $game, 4);
 [$a1, $a2, $a3, $a4] = assignmentOrder($db, $game);
 $db->exec("INSERT INTO assignment_ai_dialog (assignment_id, role, message) VALUES ($a2, 'ai', 'vraag')");
+$db->exec("INSERT INTO ai_rubric_versions (game_id, assignment_id, hash, rubric_json, source) VALUES ($game, $a2, 'h2', '{}', 'operator'), ($game, $a3, 'h3', '{}', 'operator')");
 check('opdracht 2 verwijderen', deleteAssignment($db, $a2, $game, 1) === null);
 check('gat dicht: nummers 1..3', assignmentNumbers($db, $game) === [1, 2, 3] && assignmentOrder($db, $game) === [$a1, $a3, $a4]);
 check('dialoog mee weg', (int)$db->query("SELECT COUNT(*) FROM assignment_ai_dialog WHERE assignment_id = $a2")->fetchColumn() === 0);
+check('rubricversies mee weg', (int)$db->query("SELECT COUNT(*) FROM ai_rubric_versions WHERE assignment_id = $a2")->fetchColumn() === 0
+    && (int)$db->query("SELECT COUNT(*) FROM ai_rubric_versions WHERE assignment_id = $a3")->fetchColumn() === 1);
 check('audit ASSIGNMENT_DELETE', auditCount($db, 'ASSIGNMENT_DELETE') === 1);
 check('onbekende opdracht → fout', deleteAssignment($db, 999, $game, 1) !== null);
 $other = addGame($db);
@@ -593,10 +602,12 @@ foreach ([$weg, $blijft] as $g) {
     $db->exec("INSERT INTO completed_assignments (game_id, team_id, team_name, assignment_number, chat_history) VALUES ($g, $t, 'Team $g', 1, 'Team: hallo')");
     $db->exec("INSERT INTO announcements (game_id, message) VALUES ($g, 'Welkom')");
     $db->exec("INSERT INTO worker_jobs (type, game_id, status) VALUES ('report', $g, 'done')");
+    $gA = (int)$db->query("SELECT id FROM assignments WHERE game_id = $g LIMIT 1")->fetchColumn();
+    $db->exec("INSERT INTO ai_rubric_versions (game_id, assignment_id, hash, rubric_json, source) VALUES ($g, $gA, 'h', '{}', 'operator')");
 }
 $counts = function (PDO $db) {
     $out = [];
-    foreach (['games', 'teams', 'assignments', 'assignment_ai_dialog', 'team_messages', 'ai_evaluations', 'ai_team_progress', 'team_downloads',
+    foreach (['games', 'teams', 'assignments', 'assignment_ai_dialog', 'ai_rubric_versions', 'team_messages', 'ai_evaluations', 'ai_team_progress', 'team_downloads',
               'team_presence', 'completed_assignments', 'announcements', 'game_teachers', 'worker_jobs'] as $table) {
         $out[$table] = (int)$db->query("SELECT COUNT(*) FROM $table")->fetchColumn();
     }

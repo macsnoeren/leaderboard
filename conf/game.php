@@ -587,7 +587,7 @@ function deleteGame(PDO $db, int $gameId, ?int $userId, ?string $htdocsDir = nul
             $db->prepare("DELETE FROM $table WHERE team_id IN ($teamIds)")->execute([$gameId]);
         }
         $db->prepare("DELETE FROM assignment_ai_dialog WHERE assignment_id IN (SELECT id FROM assignments WHERE game_id = ?)")->execute([$gameId]);
-        foreach (['ai_team_progress', 'ai_evaluations', 'announcements', 'completed_assignments', 'assignments', 'teams', 'game_teachers', 'worker_jobs'] as $table) {
+        foreach (['ai_team_progress', 'ai_evaluations', 'ai_rubric_versions', 'announcements', 'completed_assignments', 'assignments', 'teams', 'game_teachers', 'worker_jobs'] as $table) {
             $db->prepare("DELETE FROM $table WHERE game_id = ?")->execute([$gameId]);
         }
         $db->prepare("DELETE FROM games WHERE id = ?")->execute([$gameId]);
@@ -662,6 +662,13 @@ function copyAssignments(PDO $db, int $fromGame, int $toGame, ?int $userId = nul
             }
             $insert->execute([$toGame, $number, $a['title'], $a['description'], $a['instruction'], $a['criteria'], $a['time_limit'], $file,
                               $file ? ($a['artifact_name'] ?? null) : null, $a['ai_rubric'] ?? null, $a['ai_rubric_status'] ?? 'none', (int)($a['ai_auto_allowed'] ?? 1)]);
+            // De kopie begint haar eigen rubricgeschiedenis (ai_rubric_versions) met de overgenomen rubric. Een
+            // voorstel van de AI-leerronde (ai_rubric_proposal) gaat bewust niet mee: het hoort bij de berichten
+            // van het oude spel.
+            $rubric = decodeRubric($a['ai_rubric'] ?? null);
+            if ($rubric !== null) {
+                recordRubricVersion($db, $toGame, (int)$db->lastInsertId(), $rubric, 'kopie', null, $userId);
+            }
         }
         logAudit($db, $userId, 'ASSIGNMENTS_COPY', count($source) . " opdrachten gekopieerd van spel #$fromGame naar spel #$toGame");
         if ($ownTransaction) {
@@ -1090,6 +1097,7 @@ function deleteAssignment(PDO $db, int $assignmentId, int $gameId, ?int $userId)
     try {
         $db->prepare("DELETE FROM assignments WHERE id = ?")->execute([$assignmentId]);
         $db->prepare("DELETE FROM assignment_ai_dialog WHERE assignment_id = ?")->execute([$assignmentId]);
+        $db->prepare("DELETE FROM ai_rubric_versions WHERE assignment_id = ?")->execute([$assignmentId]);
         // Via negatieve nummers, zodat de unieke index tussendoor niet botst
         $db->prepare("UPDATE assignments SET assignment_number = -(assignment_number - 1) WHERE game_id = ? AND assignment_number > ?")->execute([$gameId, $number]);
         $db->prepare("UPDATE assignments SET assignment_number = -assignment_number WHERE game_id = ? AND assignment_number < 0")->execute([$gameId]);

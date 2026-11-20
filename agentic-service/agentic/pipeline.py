@@ -1,13 +1,14 @@
 """Pijplijn per teambericht (README, "Hoe het werkt"): voorfilter → intentie → hulp-agent of
 beoordelaar → validator → beslisregels → payload voor submit_evaluation.
 
-Elke LLMError geeft een escalatie: nooit een automatische actie als een model faalt.
+Elke LLMError geeft een escalatie: nooit een automatische actie als een model faalt. Met "AI beslist zelf"
+wordt dat een melding aan het team (policy.decide_error()), anders hoort het team niets meer.
 """
 import logging
 import time
 
 from . import context, policy, prefilter
-from .agents import assessor, helper, intent, validator
+from .agents import assessor, helper, intent, prompts_version, validator
 from .llm import LLMError
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,8 @@ def task_context(task, flags):
         "grade_without_rubric": bool(task.get("grade_without_rubric", False)),
         "has_criteria": bool(str(task.get("criteria", "")).strip()),
         "auto_allowed": bool(task.get("ai_auto_allowed", True)),
+        # Spelschakelaar "AI beslist zelf": twijfel en manipulatie worden geen escalatie (policy.autonomous())
+        "autonomous": bool(task.get("autonomous", False)),
         "escalation_open": bool(task.get("escalation_open")),
         "flag_injection": flags["flag_injection"],
         "recent_attempts": int(task.get("recent_attempts", 0)),
@@ -36,11 +39,13 @@ def task_context(task, flags):
 
 
 class Pipeline:
-    def __init__(self, llm, settings, keepalive=None):
+    def __init__(self, llm, settings, keepalive=None, agent_version=None):
         self.llm = llm
         self.settings = settings
         # Verlengt de claim op het team tussen twee modelaanroepen (claim_task door dezelfde agent); False = afbreken
         self.keepalive = keepalive or (lambda task: None)
+        # Eén keer bij de start: een promptwijziging werkt pas na een herstart van de agent, dus zo klopt hij altijd
+        self.agent_version = agent_version if agent_version is not None else prompts_version()
 
     def process(self, task, agent_id):
         """Payload voor submit_evaluation. 'overig' wordt als antwoord beoordeeld (intent 'antwoord');
@@ -54,8 +59,9 @@ class Pipeline:
             decision = self._run(state, ctx, flags)
         except LLMError as e:
             logger.warning("LLM-fout bij team %s: %s", task.get("team_id"), e)
-            decision = {"decision": "escalate", "reason": f"AI-fout: {e}", "verdict": state.get("verdict"),
-                        "reply_text": state.get("reply_text", "")}
+            d = policy.decide_error(ctx, e)
+            decision = {"decision": d.decision, "reason": d.reason, "verdict": state.get("verdict"), "needs_review": d.needs_review,
+                        "reply_text": state.get("reply_text", "") if d.reply_text is None else d.reply_text}
             state["jsons"].setdefault("error", str(e))
         payload = {
             "agent_id": agent_id,
@@ -67,17 +73,27 @@ class Pipeline:
             "decision": decision["decision"],
             "reason": decision.get("reason", ""),
             "reply_text": decision.get("reply_text", ""),
+            # De AI ging door waar ze normaal een operator had gevraagd ("AI beslist zelf"): markering in ai_log.php
+            "needs_review": bool(decision.get("needs_review", False)),
             "models": sorted(set(state["models"])),
             "duration_ms": int((time.monotonic() - start) * 1000),
             "prefilter": flags,
+            "agent_version": self.agent_version,
         }
+        # Tegen welke rubric beoordeeld is: de hash uit de taak terug, zodat hij ook klopt als de rubric intussen
+        # veranderde ('' = er was geen rubric). Een taak zonder hash (oudere server): geen veld.
+        if task.get("rubric_hash") is not None:
+            payload["rubric_hash"] = task["rubric_hash"]
         for key in ("intent_json", "helper_json", "assessor_json", "validator_json"):
             if key in state["jsons"]:
                 payload[key] = state["jsons"][key]
         if "error" in state["jsons"]:
-            # De agent die faalde krijgt de fout in zijn eigen veld (zichtbaar in ai_log.php)
+            # De agent die faalde krijgt de fout in zijn eigen veld (zichtbaar in ai_log.php), en de fout gaat ook
+            # los mee: de server bewaart die in ai_evaluations.ai_error, zodat de operator een AI-fout altijd ziet
+            # (tegel op het dashboard), ook als het team met "AI beslist zelf" alleen ERROR_TEXT kreeg.
             failed = state.get("step", "intent_json")
             payload[failed] = payload.get(failed) or {"error": state["jsons"]["error"]}
+            payload["error"] = state["jsons"]["error"]
         if state.get("progress"):
             payload["progress"] = state["progress"]
         return payload
@@ -124,7 +140,7 @@ class Pipeline:
         state["reply_text"] = out["reactie_team"]
         vout, vmeta = self._call(state, "validator_json", validator.check_question, task, out)
         state["jsons"]["validator_json"] = {"vraag": vmeta}
-        decision, reason = policy.decide_question(ctx, {
+        d = policy.decide_question(ctx, {
             "kan_beantwoorden": out["kan_beantwoorden"],
             "was_vraag": vout["was_vraag"],
             "verklapt_antwoord": vout["verklapt_antwoord"],
@@ -132,10 +148,12 @@ class Pipeline:
             "mens_nodig": vout["mens_nodig"],
             "redenen": vout["redenen"],
         })
-        if decision == "reassess":
+        if d.decision == "reassess":
             state["reply_text"] = ""
             return None
-        return {"decision": decision, "reason": reason, "verdict": None, "reply_text": out["reactie_team"]}
+        # Een eigen tekst van de beslisregels (vaste afwijzing/neutrale tekst) gaat vóór die van de hulp-agent
+        return {"decision": d.decision, "reason": d.reason, "verdict": None, "needs_review": d.needs_review,
+                "reply_text": out["reactie_team"] if d.reply_text is None else d.reply_text}
 
     def _answer(self, state, ctx):
         task = state["task"]
@@ -153,7 +171,7 @@ class Pipeline:
         vout, vmeta = self._call(state, "validator_json", validator.check_answer, task, main)
         previous = state["jsons"].get("validator_json")
         state["jsons"]["validator_json"] = dict(previous, antwoord=vmeta) if isinstance(previous, dict) and "vraag" in previous else vmeta
-        decision, reason = policy.decide_answer(ctx, {
+        d = policy.decide_answer(ctx, {
             "verdict": assessment["verdict"],
             "validator_verdict": vout["eigen_oordeel"],
             "akkoord": vout["akkoord"],
@@ -168,5 +186,7 @@ class Pipeline:
         note = main.get("toelichting_docent", "").strip()
         if assessment["forgotten"]:
             note = f"Opnieuw beoordeeld: eerder bereikt was al {', '.join(assessment['forgotten'])}. {note}".strip()
-        return {"decision": decision, "reason": f"{reason}. {note}".strip() if note else reason,
-                "verdict": assessment["verdict"], "reply_text": main["feedback_team"]}
+        # Een eigen tekst van de beslisregels (vaste afwijzing/neutrale tekst) gaat vóór de feedback van de beoordelaar
+        return {"decision": d.decision, "reason": f"{d.reason}. {note}".strip() if note else d.reason,
+                "verdict": assessment["verdict"], "needs_review": d.needs_review,
+                "reply_text": main["feedback_team"] if d.reply_text is None else d.reply_text}

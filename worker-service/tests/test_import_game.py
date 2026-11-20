@@ -1,6 +1,8 @@
 """Import als nieuw spel, zonder en met voortgang."""
+import json
 import os
 import shutil
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -166,6 +168,43 @@ class ImportTest(unittest.TestCase):
         self.assertIsNone(archive[1]["team_id"])
         self.assertEqual(archive[1]["team_name"], "Vertrokken Team")
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM announcements WHERE game_id = ?", (game_id,)).fetchone()[0], 2)
+
+    def test_verdict_reason_survives_export_import(self):
+        self.ids = seed_game(self.env)
+        self.conn.execute("UPDATE ai_evaluations SET teacher_verdict = 'disagree', teacher_verdict_reason = 'te_streng', "
+                          "teacher_verdict_note = 'De huismeester telt ook.', rubric_hash = ?, agent_version = 'v1' WHERE id = ?",
+                          ("a" * 64, self.ids["evaluation"]))
+        game_id, _ = self.do_import(self.export())
+        ev = self.conn.execute("SELECT * FROM ai_evaluations WHERE game_id = ?", (game_id,)).fetchone()
+        self.assertEqual((ev["teacher_verdict_reason"], ev["teacher_verdict_note"], ev["rubric_hash"], ev["agent_version"]),
+                         ("te_streng", "De huismeester telt ook.", "a" * 64, "v1"))
+
+    def test_rubric_proposal_is_not_exported(self):
+        self.ids = seed_game(self.env)
+        self.conn.execute("UPDATE assignments SET ai_rubric_proposal = '{\"job_id\": 1}' WHERE id = ?", (self.ids["assignment"],))
+        path = self.export()
+        with tarfile.open(path, "r:gz") as tar:
+            manifest = json.loads(tar.extractfile("manifest.json").read())
+        self.assertTrue(all("ai_rubric_proposal" not in a for a in manifest["assignments"]))
+        game_id, _ = self.do_import(path)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM assignments WHERE game_id = ? AND ai_rubric_proposal IS NOT NULL",
+                                           (game_id,)).fetchone()[0], 0)
+
+    def test_archive_without_verdict_reason_gives_null(self):
+        path = os.path.join(self.tmp, "a.tar.gz")
+        progress = {"game": {"status": "running"}, "teams": [{"ref": "t1", "team_name": "A", "current_level": 1}],
+                    "messages": [{"ref": "m1", "team_ref": "t1", "assignment_number": 1, "sender": "team", "message": "x"}],
+                    "evaluations": [{"ref": "e1", "team_ref": "t1", "assignment_number": 1, "message_ref": "m1", "intent": "antwoord",
+                                     "decision": "suggest", "teacher_verdict": "disagree"}]}
+        make_archive(path, {"format": "operationroom-game", "format_version": 3, "include_progress": True, "game": {"name": "X"},
+                            "assignments": [{"assignment_number": 1, "title": "T"}], "files": {}},
+                     {"progress.json": json.dumps(progress).encode()})
+        game_id, _ = self.do_import(path)
+        ev = self.conn.execute("SELECT * FROM ai_evaluations WHERE game_id = ?", (game_id,)).fetchone()
+        self.assertEqual(ev["teacher_verdict"], "disagree")
+        self.assertIsNone(ev["teacher_verdict_reason"])
+        self.assertIsNone(ev["teacher_verdict_note"])
+        self.assertIsNone(ev["rubric_hash"])
 
     def test_finished_source_stays_finished(self):
         self.ids = seed_game(self.env, status="finished")

@@ -85,6 +85,9 @@ def build_prompt(job):
     dialog = "\n".join(f"{'Vraag van de AI' if d.get('role') == 'ai' else 'Antwoord van de docent'}: {context.neutralize(d.get('message', ''))}"
                        for d in job.get("dialog") or []) or "(nog geen)"
     parts = [context.block("OPDRACHT", "\n".join(lines)), context.block("EERDERE VRAGEN EN ANTWOORDEN", dialog)]
+    examples = examples_block(job.get("examples"))
+    if examples:
+        parts.append(examples)
     if job.get("rubric"):
         parts.append(context.rubric_block(job["rubric"]))
     if must_give_rubric(job):
@@ -92,6 +95,27 @@ def build_prompt(job):
     else:
         parts.append(f"Ronde {job.get('round', 1)} van {job.get('max_rounds', 3)}. Stel vragen of geef een rubric.")
     return "\n\n".join(parts)
+
+
+_REASONS = {"te_streng": "de AI was te streng", "te_soepel": "de AI was te soepel"}
+
+
+def examples_block(examples):
+    """Antwoorden die teams echt gaven, met het oordeel van de operator (AI-leerronde, eerste rubric): daarmee vult de
+    assistent ook_goed en veelgemaakte_fouten met wat teams werkelijk schreven en legt hij de grens van voldoende
+    waar de operator hem legde. Teamtekst in een data-blok, zonder teamnamen; beurten waarbij manipulatie gezien
+    werd (escalation_hard) gaan er nooit in. Geen voorbeelden: None, en de prompt is dezelfde als zonder."""
+    lines = []
+    for e in examples or []:
+        if e.get("escalation_hard"):
+            continue
+        label = "goed (de operator zette het team door of gaf de AI gelijk)" if e.get("goed") else "nog niet goed"
+        extra = "".join([f"; {_REASONS[e['reason']]}" if e.get("reason") in _REASONS else "",
+                         f"; notitie van de docent: {context.neutralize(e['note'])}" if e.get("note") else ""])
+        lines.append(f"[antwoord {e.get('id')}] Oordeel van de docent: {label}{extra}\nTeam: {context.neutralize(e.get('text', ''))}")
+    if not lines:
+        return None
+    return context.block("BEOORDEELDE ANTWOORDEN", "\n\n".join(lines))
 
 
 def make_check(job):

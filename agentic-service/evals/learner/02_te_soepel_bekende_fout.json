@@ -1,0 +1,154 @@
+{
+ "name": "02_te_soepel_bekende_fout",
+ "description": "De AI zette een team door dat 'de tuinman' noemde; de operator zette het terug.",
+ "job": {
+  "job_id": 0,
+  "game": {
+   "name": "Eval"
+  },
+  "limits": {
+   "max_turns": 200,
+   "max_changes": 8,
+   "max_questions": 3,
+   "max_rounds": 2
+  },
+  "assignments": [
+   {
+    "number": 1,
+    "title": "De verdwenen kas",
+    "description": "Uit de kas van de school is geld verdwenen.",
+    "instruction": "Wie heeft het geld gestolen, en waarom?",
+    "criteria": "Jan de Vries, de conciërge. Motief: gokschulden; hij verduisterde de kas om zijn schuld af te lossen. 'De conciërge' zonder naam is voldoende.",
+    "time_limit": 0,
+    "has_attachment": false,
+    "rubric_status": "approved",
+    "clarifications": [],
+    "dialog": [],
+    "learn_round": 1,
+    "max_rounds": 2,
+    "rubric_hash": "h",
+    "rubric": {
+     "kern": "Het team noemt de conciërge als dader.",
+     "aspecten": [
+      {
+       "naam": "Dader",
+       "verplicht": true,
+       "onvoldoende": "Geen of een verkeerde persoon.",
+       "voldoende": "De conciërge, zonder naam.",
+       "goed": "Jan de Vries, de conciërge."
+      },
+      {
+       "naam": "Motief",
+       "verplicht": false,
+       "onvoldoende": "Geen motief.",
+       "voldoende": "Geldproblemen.",
+       "goed": "Gokschulden en de verduisterde kas."
+      }
+     ],
+     "ook_goed": [
+      "meneer De Vries"
+     ],
+     "veelgemaakte_fouten": [],
+     "verduidelijkingen_vraag": [],
+     "niveau_regel": "voldoende = alle verplichte aspecten minimaal voldoende; goed = alle aspecten goed"
+    }
+   }
+  ],
+  "teams": [
+   {
+    "team_id": 3,
+    "team_name": "Evalteam 3",
+    "current_level": 1,
+    "messages": [
+     {
+      "id": 31,
+      "level": 1,
+      "sender": "team",
+      "time": "2026-11-01 10:00:00",
+      "text": "De tuinman, want hij had de sleutel."
+     }
+    ],
+    "evaluations": [
+     {
+      "message_id": 31,
+      "level": 1,
+      "intent": "antwoord",
+      "verdict": "voldoende",
+      "decision": "level_up",
+      "reason": "Noemt een dader met motief.",
+      "reply_text": "",
+      "teacher_verdict": null,
+      "time": "2026-11-01 10:00:00",
+      "id": 31,
+      "teacher_verdict_reason": null,
+      "teacher_verdict_note": null,
+      "rubric_hash": "h",
+      "agent_version": "v",
+      "escalation_hard": false,
+      "ai_error": null,
+      "models": "m"
+     }
+    ],
+    "completed": [
+     {
+      "level": 1,
+      "accepted_message_id": 31,
+      "leveled_by": "ai",
+      "time": "2026-11-01 10:02:00"
+     }
+    ],
+    "level_downs": [
+     {
+      "to_level": 1,
+      "time": "2026-11-01 10:05:00"
+     }
+    ]
+   },
+   {
+    "team_id": 4,
+    "team_name": "Evalteam 4",
+    "current_level": 1,
+    "messages": [
+     {
+      "id": 41,
+      "level": 1,
+      "sender": "team",
+      "time": "2026-11-01 10:00:00",
+      "text": "Volgens ons de tuinman."
+     }
+    ],
+    "evaluations": [
+     {
+      "message_id": 41,
+      "level": 1,
+      "intent": "antwoord",
+      "verdict": "voldoende",
+      "decision": "reply",
+      "reason": "AI-reden",
+      "reply_text": "",
+      "teacher_verdict": "disagree",
+      "time": "2026-11-01 10:00:00",
+      "id": 41,
+      "teacher_verdict_reason": "te_soepel",
+      "teacher_verdict_note": null,
+      "rubric_hash": "h",
+      "agent_version": "v",
+      "escalation_hard": false,
+      "ai_error": null,
+      "models": "m"
+     }
+    ],
+    "completed": [],
+    "level_downs": []
+   }
+  ]
+ },
+ "expected": {
+  "soort": "wijzigingen",
+  "fields": [
+   "veelgemaakte_fouten",
+   "aspecten.Dader.voldoende",
+   "aspecten.Dader.onvoldoende"
+  ]
+ }
+}

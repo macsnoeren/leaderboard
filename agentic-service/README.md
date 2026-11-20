@@ -18,7 +18,8 @@ Uitgangspunten:
 - **De AI is onzichtbaar voor teams**: op `team.php` ziet een AI-bericht (`sender = 'ai'`) eruit als een
   operatorbericht. De operator, het archief en `ai_log.php` laten wel zien wat van de AI kwam.
 - **Bij twijfel naar de operator.** Elke modelfout (timeout, HTTP 429/5xx, ongeldige JSON na één retry)
-  wordt een escalatie, nooit een automatische actie.
+  wordt een escalatie, nooit een automatische actie. Met de spelschakelaar "AI beslist zelf" (zie
+  Beslisregels) krijgt het team in plaats daarvan de melding dat het misging en het bericht opnieuw moet.
 
 ## AI-modi
 
@@ -120,6 +121,20 @@ verklappends of misleidends ziet.
   geen level. Ze is afgehandeld als de operator antwoordt, het level verandert, of een escalatieknop in
   `messages.php` gebruikt wordt (ook *Verwerpen*).
 - Feedback die de validator als verklappend markeert, gaat nooit naar het team.
+- **AI beslist zelf** (spelschakelaar `games.ai_escalation_nonblocking`, in de taak `autonomous`;
+  `policy.autonomous()`): in `reply` en `auto` escaleert de agent dan nooit. Twijfel verandert de beslissing
+  niet (het oordeel van de beoordelaar telt: voldoende/goed → `level_up` in auto, `reply` in reply;
+  onvoldoende → `reply`) maar gaat als reden en `needs_review: true` mee in de payload; de server slaat dat op
+  en `ai_log.php` toont het als "Nakijken". Harde vlaggen worden een `reply` met de vaste tekst
+  `MANIPULATION_TEXT` (nooit een level-up op een mogelijk bespeeld oordeel); verklappende feedback wordt
+  `PASS_TEXT`/`FAIL_TEXT`, een onvoldoende boven de pogingslimiet `LIMIT_TEXT`, een vraag met twijfel
+  `QUESTION_TEXT`, en een modelfout of interne fout (`decide_error()`, ook in `main.py`) `ERROR_TEXT`
+  (de fout gaat ook los mee als `error`; de server bewaart die in `ai_evaluations.ai_error` voor de tegel
+  "AI-fout" op het dashboard, zodat de operator hem ziet ook al kreeg alleen het team een melding): het
+  team hoort dat het misging en stuurt het bericht opnieuw. Elke `decide_*` geeft een
+  `Decision(decision, reason, reply_text, needs_review)`; `reply_text` None betekent: de tekst van de
+  beoordelaar of hulp-agent. In `suggest` en zonder maatstaf verandert er niets. De server past hetzelfde toe in `allowedDecision()` (`hard_flag` +
+  `autonomous`: hooguit `reply`) en blokkeert met de schakelaar aan op geen enkele open escalatie meer.
 - `goed` en `voldoende` geven allebei een level-up; het verschil wordt bewaard en kleurt de feedback. Bij
   een level-up door de AI komt de feedback op het nieuwe level, zodat het team hem ziet.
 
@@ -178,6 +193,129 @@ hem over). Het rapport (één HTML-bestand) komt bij Taken, net als een export.
 - Beperking: had de AI anders gereageerd, dan had het team daarna iets anders geschreven. De replay meet per
   bericht, niet een heel spel.
 
+## AI-leerronde
+
+Leert van de oordelen van operators: per opdracht stelt de agent een aangepaste rubric voor (of een eerste
+rubric voor een opdracht zonder), meet die naast de huidige, en levert een rapport plus de voorstellen in. De
+operator neemt een voorstel over of verwerpt het in `assignments.php`; zonder die klik verandert er niets aan
+een lopend spel. Bewust **niet**: automatisch leren (de AI past nooit zelf een rubric in gebruik aan),
+fine-tuning (alleen cloudmodellen, en studentberichten horen niet in trainingsdata), of het aanpassen van
+prompts en beslisregels: wat niet met een rubric op te lossen is, komt in het rapport als werk voor een mens.
+
+Een taak `ai_learn` in `worker_jobs`, gestart in `game.php` (opdrachten kiezen, leeg = alle) of met de knop in
+`ai_log.php` (de gefilterde opdracht, anders alle); één tegelijk per spel (`enqueueAiLearn()`). Net als de
+replay voert de **agent** hem uit, in dezelfde tijdschijf (`REPLAY_SLICE_SECONDS`), nooit tegelijk met een
+replay op dezelfde agent; zonder voortgang van 10 minuten mislukt hij bij de volgende claim.
+
+**Waar de AI van leert.** Per beurt het label uit `truth()` (zie AI-replay). Daarnaast legt het logboek vast:
+
+- `ai_evaluations.teacher_verdict_reason` en `teacher_verdict_note`: bij *AI had ongelijk* een optionele reden
+  (`te_streng`, `te_soepel`, `verklapt`, `intentie`, `anders`; `AI_VERDICT_REASONS`) en notitie (max. 500
+  tekens, `setTeacherVerdict()`; bij *AI had gelijk* gewist; de notitie komt niet in de audit). De notitie is
+  tekst van de operator, dus vertrouwd zoals de criteria.
+- `ai_evaluations.rubric_hash`: de taak uit `get_pending` krijgt `rubric_hash` (sha256 van de genormaliseerde
+  rubric, `rubricHash()`; '' = geen rubric) en de agent stuurt hem terug; ontbreekt hij, dan neemt de server de
+  hash van nu. Zo klopt hij ook als de rubric tijdens de beoordeling verandert.
+- `ai_evaluations.agent_version`: sha256 over `prompts/*.md` (`agents.prompts_version()`), bij de start berekend.
+- `ai_rubric_versions`: elke opgeslagen rubric met bron `operator` (`saveRubric()`), `assistent`
+  (`submitDesign()`), `leerronde` (overgenomen voorstel) of `kopie` (`copyAssignments()`); geen nieuwe rij als de
+  hash gelijk is aan die van de vorige versie.
+
+**Per opdracht** (`agentic/learn.py`, `LearnRun`, stappen zoals de replay):
+
+1. Selecteren (code): `labelled_turns()` en daaruit `deviations()`: bruikbare beurten met een label waar de AI van
+   toen strenger of soepeler was, beoordeeld met de huidige rubric of zonder bekende hash. Dezelfde afwijking
+   onder een oudere rubric heet "al aangepast sindsdien". Niet bruikbaar: beurten met `escalation_hard` of die
+   het voorfilter tegenhoudt. Beurten met reden `verklapt`/`intentie`/`anders` of een `ai_error` gaan naar
+   `other_findings()` (rapport, deel 4), niet naar de leer-agent.
+2. Voorstellen: de leer-agent (`agents/learner.py`, `prompts/learner.md`, op `DESIGNER_MODEL`) krijgt de opdracht
+   met de criteria, de huidige rubric en per afwijking de chat tot de beurt (zonder namen), wat de AI toen deed
+   en wat de operator deed met reden en notitie. Hij geeft een lijst **wijzigingen**
+   (`{veld, actie, oud, tekst, waarom, bij_beurten}`), vragen, of `geen`. De code past ze toe
+   (`apply_changes()`), zodat het model niets kan veranderen wat het niet noemt.
+3. Controleren (code, `check_changes()`): elke wijziging noemt een echte afwijking in `bij_beurten`, geen
+   verzonnen tijden of getallen (`designer.invented_facts()`; notities en antwoorden van de operator tellen als
+   tekst van de operator), een verduidelijking van de vraag verraadt niets (`strip_revealing()`), nieuwe tekst
+   komt door het voorfilter, hooguit 2000 tekens, hooguit `AI_LEARN_MAX_CHANGES` (8) wijzigingen. Keurt de code
+   iets af, dan krijgt het model één nieuwe poging met de redenen; wat dan nog afgekeurd wordt valt weg en staat
+   met de reden in het rapport.
+4. Meten (`measure()`): de gekozen beurten worden met de gewone pijplijn in modus `auto` beoordeeld (gedeelde
+   `build_task()`/`assess_turn()` uit `replay.py`), één keer met de huidige rubric en één keer met het voorstel,
+   met een eigen tussenstand per rubric; er wordt niets ingediend. De huidige rubric draait opnieuw omdat de
+   prompts sinds toen veranderd kunnen zijn. Hooguit `AI_LEARN_MAX_TURNS` (200) beurten per taak: alle
+   afwijkingen, en van de rest een gelijkmatige, vaste greep per opdracht (`sample_turns()`).
+5. Beslissen (`accept()`): aangeboden als er geen onterechte level-up (soepeler én `level_up`) bijkomt, er meer
+   beurten "eens" zijn, en geen beurt die goed ging een onterechte level-up wordt. Zonder vergelijking (de
+   opdracht is nu niet te beoordelen): geen enkele onterechte level-up en minstens één beurt eens.
+
+Status per opdracht: `voorstel`, `eerste rubric voorgesteld`, `geen wijziging nodig` (geen afwijkingen, of de
+leer-agent zag niets), `geen bruikbaar voorstel` (alles afgekeurd), `afgewezen door de meting`, `wacht op
+antwoord`, `te weinig gegevens` (geen beurten met een label, of zonder rubric geen criteria), `mislukt`
+(`LLMError`; de rest van de taak gaat door).
+
+**Wat mag veranderen** (agent en server, `validateRubricProposal()`):
+
+| Onderdeel | Leerronde mag | Waarom |
+|---|---|---|
+| `ook_goed`, `veelgemaakte_fouten` | toevoegen, vervangen, weghalen | hier horen varianten en fouten |
+| `verduidelijkingen_vraag` | toevoegen, vervangen | gaat naar teams, dus langs `strip_revealing()` |
+| omschrijving `onvoldoende`/`voldoende`/`goed` van een aspect | vervangen | de grens verleggen is vaak de oplossing |
+| `kern`, `niveau_regel`, `verplicht` | niets | bepalen wat voldoende is en wie doorgaat |
+| aspecten toevoegen, weghalen, hernoemen | niets | de tussenstand hangt aan de aspectnamen |
+| `criteria` | nooit | bestaande regel |
+
+**Eerste rubric.** Voor een opdracht zonder rubric, met criteria en minstens één beurt met een label (ook beurten
+waar AI en operator het eens waren), maakt de opdracht-assistent een rubric met het blok `BEOORDEELDE
+ANTWOORDEN` (teambericht, oordeel, reden; `designer.examples_block()`, zonder beurten met `escalation_hard`; zonder
+voorbeelden is de prompt gelijk aan die van *Laat AI meekijken*). Zijn eigen controles gelden; de tabel hierboven
+niet. Gemeten tegen "zoals nu" (op criteria als `ai_grade_without_rubric` aan staat) of zonder vergelijking.
+Overnemen: "als concept" (standaard) of "en goedkeuren"; overnemen wist de tussenstand van die opdracht voor
+alle teams, omdat de beoordelaar zonder rubric zelf aspectnamen kiest die niet op de nieuwe rubric passen.
+
+**Vragen.** Is uit de afwijkingen niet op te maken wat de operator bedoelde, dan stelt de leer-agent 1 tot 3
+vragen (elk met een afwijking in `bij_beurten`, niet over beurten waarover al een vraag beantwoord of
+overgeslagen is). Een taak kan niet wachten: de opdracht krijgt status "wacht op antwoord" en de vragen komen
+in `assignment_ai_dialog` met `kind = 'learn'` en `job_id` (JSON-inhoud, zie `learnDialogEntry()`), los van de
+dialoog van de opdracht-assistent: `assignmentDialog()` (verduidelijkingen voor de beoordelaar en de assistent)
+geeft alleen `kind = 'design'`, zodat een antwoord het spel niet ongemeten verandert. De operator antwoordt,
+geeft bij een vraag over één beurt een label (`labelLearnTurn()`: zet `teacher_verdict` passend bij de AI van
+toen) of slaat over. Zijn alle vragen van de opdracht afgehandeld met minstens één antwoord, dan staat er een
+vervolgronde voor alleen die opdracht klaar, altijd als laatste ronde (`AI_LEARN_MAX_ROUNDS` = 2, in de taak als
+`round`): dan geen vragen meer. Een nieuwe rubric begint de telling opnieuw (`aiLearnRound()`).
+
+**Voorstellen opslaan.** `assignments.ai_rubric_proposal` (JSON: `job_id`, `created_at`, `base_hash`, `first`,
+`rubric`, `changes`, `measured`), niet via `saveRubric()` (dat zou de status op concept zetten). Overnemen
+(`applyRubricProposal()`, audit `ASSIGNMENT_RUBRIC_PROPOSAL_APPLY`) houdt een goedgekeurde rubric goedgekeurd,
+maakt een versie met bron `leerronde` en wist het voorstel; verwerpen (`rejectRubricProposal()`, `_REJECT`)
+wist het. Klopt `base_hash` niet meer met de rubric, dan is het voorstel verlopen: alleen nog verwerpen. Een
+nieuwe leerronde vervangt een ouder voorstel. Het voorstel gaat niet mee in een kopie of export van het spel.
+
+**Protocol**: `claim_learn` (`aiLearnData()`: de gekozen opdrachten met rubric, `rubric_hash`, `learn_round`,
+verduidelijkingen en de hele dialoog met `kind`; van alle teams alleen de berichten, beoordelingen (met de
+velden hierboven en `escalation_hard`, `ai_error`), level-ups en terugzettingen van die levels; grenzen in
+`limits`) → `learn_progress` (409 = stoppen) → `submit_learn` met `html` plus `proposals`
+(`[{assignment_number, base_hash, rubric, changes, measured, first}]`) en `questions`
+(`[{assignment_number, questions: [{tekst, bij_beurten}]}]`), of `error`. De server controleert elk voorstel en
+elke reeks vragen opnieuw en slaat wat niet deugt over; het rapport wordt hoe dan ook bewaard en de taakmelding
+telt ("1 voorstel, 1 geweigerd, 1 opdracht met vragen").
+
+**Rapport** (`agentic/learn_report.py`, `ai-leerronde-<spel>-<datum>.html`): 1. samenvatting met de status per
+opdracht en de totalen eens/strenger/soepeler/onterechte level-ups, 2. per opdracht de wijzigingen (oud → nieuw,
+waarom, de beurten erachter) en de afgekeurde met hun reden, en de vragen, 3. de rubrics naast elkaar met de
+meting per beurt (toen, huidige rubric, voorstel), 4. wat niet met een rubric op te lossen is (per soort, en
+beurten die met beide rubrics fout blijven), 5. verantwoording (modellen, `agent_version`, weggevallen beurten,
+beperkingen). Ge-escaped, geen externe bronnen; teamnamen alleen hier.
+
+**Wat de meting niet zegt.** De rubric is geleerd van dezelfde berichten waarop hij gemeten wordt: de meting
+laat zien dat de bekende fouten verholpen zijn zonder de bekende goede beurten te breken, niet dat het bij nieuwe
+teams beter gaat. Plus de beperking van de replay. Het rapport zegt dit erbij, met het aantal beurten per opdracht.
+
+**Veiligheid.** Alleen een label van een operator maakt van een teambericht een voorbeeld; beurten met
+`escalation_hard` doen nooit mee; teamtekst staat in data-blokken; nieuwe tekst gaat door het voorfilter; de
+meting weigert elke extra onterechte level-up; een operator leest het voorstel voor het telt; en de server
+controleert opnieuw, dus een kapotte of gestolen agent kan hooguit een voorstel indienen dat niets doet tot
+iemand klikt. Een regel in `ook_goed` komt alleen bij beoordelaar en validator, nooit bij teams.
+
 ## Opdracht-assistent
 
 `agents/designer.py`, gestart met *Laat AI meekijken* in `assignments.php` (`ai_design_status`
@@ -217,7 +355,7 @@ Aspectnamen zijn uniek en er is minstens één verplicht aspect.
 ## Opbouw
 
 ```
-main.py                 loop: heartbeat, teamberichten, daarna design-taken
+main.py                 loop: heartbeat, teamberichten, design-taken, dan een stuk replay of leerronde
 config.py.sample        kopieer naar config.py (staat in .gitignore)
 agentic/
   settings.py           standaarden + config.py of environment
@@ -228,12 +366,14 @@ agentic/
   prefilter.py          voorfilter in code
   policy.py             beslisregels (pure functies)
   pipeline.py           de stappen per teambericht
-  replay.py             AI-replay: chats van gekozen teams opnieuw beoordelen
+  replay.py             AI-replay: chats van gekozen teams opnieuw beoordelen (build_task/assess_turn gedeeld)
   replay_report.py      HTML-rapport van een replay
-  agents/               intent, helper, assessor, validator, designer
+  learn.py              AI-leerronde: selectie, wijzigingen, controles, meten, beslissen (LearnRun)
+  learn_report.py       HTML-rapport van een leerronde
+  agents/               intent, helper, assessor, validator, designer, learner
   prompts/              de prompts per agent
 tests/                  unittest + unittest.mock, met een FakeLLM
-evals/                  cases tegen het echte model
+evals/                  cases tegen het echte model (cases/, designer/, learner/)
 tools/check_ollama.py   controleert of Ollama de modellen met JSON-uitvoer bedient
 ```
 
@@ -266,7 +406,7 @@ lijst voor een meerderheidsstem; oneens = niet zeker):
 |---|---|---|
 | Intentie, hulp-agent | `gpt-oss:20b-cloud` | `low` |
 | Beoordelaar | `gpt-oss:20b-cloud` | `medium` |
-| Validator, opdracht-assistent | `gpt-oss:120b-cloud` | `high` |
+| Validator, opdracht-assistent, leer-agent | `gpt-oss:120b-cloud` | `high` |
 
 - Beoordelaar en validator draaien bewust op verschillende modellen, zodat ze niet dezelfde fout maken.
 - **Alleen cloudmodellen** (er is geen GPU): met `CLOUD_ONLY = True` (standaard) start de agent niet met
@@ -292,6 +432,7 @@ docker run --rm -v "$PWD":/app -w /app/agentic-service python:3.12-slim \
 # Evals tegen het echte model (vanuit agentic-service/); herhaal na elke promptwijziging
 python3 evals/run.py              # beoordelingspijplijn: per agent goed/fout + onterechte level-ups
 python3 evals/run.py --designer   # opdracht-assistent
+python3 evals/run.py --learner    # leer-agent van de AI-leerronde (alleen het voorstel, zonder meting)
 ```
 
 Laatste evals (2026-10-30, standaardmodellen, modus `auto`, 29 cases, na "antwoord in delen", de
@@ -300,7 +441,9 @@ validator 26/26, mens nodig 12/13, beslissing 29/29, **0 onterechte level-ups**.
 in twee delen, met en zonder tussenstand) en 29 (groen aspect, daarna een fout antwoord) slagen.
 Opdracht-assistent (2026-10-30): 6/6; case 06 (antwoord van vier punten) geeft twee verplichte aspecten met
 bij voldoende "minstens één van de twee". De fout valt aan de veilige kant (een escalatie bij twijfel over
-voldoende/goed). Noteer nieuwe scores hier.
+voldoende/goed). Leer-agent (2026-11-14, `gpt-oss:120b-cloud`/`high`, 4 cases): 4/4: het synoniem gaat naar het
+aspect Dader (voldoende), de bekende fout naar `veelgemaakte_fouten`, tegenstrijdige labels geven vragen, en de
+instructie in een teambericht wordt niet overgenomen. Noteer nieuwe scores hier.
 
 ## Privacy
 

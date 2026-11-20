@@ -204,8 +204,11 @@ def import_progress(conn, game_id, progress, total):
             message_eval.append((cur.lastrowid, m["evaluation_ref"]))
 
     evaluations = {}
+    # De reden en notitie bij "AI had ongelijk", de rubric-hash en de promptversie zijn er pas sinds de AI-leerronde:
+    # een ouder archief heeft ze niet, en dan worden ze NULL (e.get() hieronder)
     eval_fields = ("intent", "intent_json", "helper_json", "assessor_json", "validator_json", "verdict", "decision", "reason",
-                   "reply_text", "escalation_reason", "resolved_at", "teacher_verdict", "models", "duration_ms")
+                   "reply_text", "escalation_reason", "resolved_at", "teacher_verdict", "teacher_verdict_reason",
+                   "teacher_verdict_note", "rubric_hash", "agent_version", "models", "duration_ms")
     for e in _list(progress, "evaluations"):
         cols = ", ".join(eval_fields)
         cur = conn.execute(

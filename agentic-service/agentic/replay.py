@@ -96,6 +96,72 @@ def category(intent, verdict, decision, truth_value):
     return "soepeler" if passed else "strenger"
 
 
+# --- gedeeld met de AI-leerronde (learn.py): een beurt opnieuw beoordelen zonder iets in te dienen ---------------
+
+def recent_count(results, team_id, level, message, intent):
+    """Beoordelingen van dit team op dit level in de 10 minuten vóór dit bericht, zoals aiRecentCounts()."""
+    now = _time(message["time"])
+    if now is None:
+        return 0
+    count = 0
+    for r in results.values():
+        if r["team_id"] == team_id and r["level"] == level and r["intent"] == intent and r["decision"] != "escalate":
+            t = _time(r["time"])
+            if t is not None and now - RECENT < t <= now:
+                count += 1
+    return count
+
+
+def build_task(job, assignment, rubric, team, level, msgs, i, progress, results, grade_without_rubric=False):
+    """De taak zoals aiPendingTasks() hem op dat moment had gegeven, in modus auto: wat doet de AI zelf? `rubric` is
+    de rubric waarmee beoordeeld wordt (None = geen); met `grade_without_rubric` beoordeelt de AI dan op de criteria,
+    zoals met de spelschakelaar. `results` zijn de eerdere uitkomsten van deze run (voor de tellers)."""
+    m = msgs[i]
+    game = job.get("game") or {}
+    task = {
+        "team_id": team["team_id"], "game_status": "running", "current_level": level,
+        "assignment_title": assignment["title"], "description": assignment["description"], "instruction": assignment["instruction"],
+        "criteria": assignment["criteria"], "time_limit": assignment.get("time_limit", 0),
+        "message_id": m["id"], "message_time": m["time"],
+        "ai_mode": "auto", "ai_auto_allowed": True,
+        "rubric": rubric, "rubric_status": "approved" if rubric else "none",
+        "clarifications": assignment.get("clarifications") or [],
+        "recent_attempts": recent_count(results, team["team_id"], level, m, "antwoord"),
+        "recent_questions": recent_count(results, team["team_id"], level, m, "vraag"),
+        "max_attempts": int(game.get("ai_max_attempts", 5)), "max_questions": int(game.get("ai_max_questions", 5)),
+        "escalation_open": False,
+        "progress": progress,
+        "messages": [{"id": x["id"], "sender": x["sender"], "time": x["time"], "text": x["text"]} for x in msgs[:i + 1]],
+    }
+    if grade_without_rubric:
+        task["grade_without_rubric"] = True
+    return task
+
+
+def assess_turn(pipeline, agent_id, task, team, level, msgs, i, progress):
+    """Beoordeelt één beurt met de gewone pijplijn (er wordt niets ingediend) en zet de uitkomst naast wat er toen
+    gebeurde. `progress` ((team_id, level) → tussenstand) wordt bijgewerkt zoals updateTeamProgress() dat doet."""
+    payload = pipeline.process(task, agent_id)
+    key = (team["team_id"], level)
+    if payload.get("intent") == "antwoord" and payload.get("progress"):
+        previous = (progress.get(key) or {}).get("aspects") or []
+        progress[key] = {"aspects": assessor.merge_progress(previous, payload["progress"]["aspects"], task["messages"]),
+                         "summary": payload["progress"].get("summary") or (progress.get(key) or {}).get("summary", "")}
+    truth_value, truth_text = truth(team, level, msgs, i)
+    old = old_evaluation(team, msgs[i]["id"])
+    m = msgs[i]
+    return {
+        "team_id": team["team_id"], "level": level, "message_id": m["id"], "time": m["time"],
+        "intent": payload.get("intent"), "verdict": payload.get("verdict"), "decision": payload.get("decision"),
+        "reason": payload.get("reason", ""), "reply_text": payload.get("reply_text", ""),
+        "models": payload.get("models", []), "duration_ms": payload.get("duration_ms"),
+        "progress": [dict(a) for a in (progress.get(key) or {}).get("aspects", [])],
+        "truth": truth_value, "truth_text": truth_text, "old": old,
+        "category": category(payload.get("intent"), payload.get("verdict"), payload.get("decision"), truth_value),
+        "old_category": (category(old.get("intent"), old.get("verdict"), old.get("decision"), truth_value) if old else None),
+    }
+
+
 class ReplayRun:
     def __init__(self, job, llm, settings, pipeline=None):
         self.job = job
@@ -172,61 +238,14 @@ class ReplayRun:
     # --- beoordelen -------------------------------------------------------------------------------------
 
     def build_task(self, team, level, msgs, i):
-        """De taak zoals aiPendingTasks() hem op dat moment had gegeven, in modus auto: wat doet de AI zelf?"""
-        a = self.assignments[level]
-        m = msgs[i]
-        rubric = self.rubric_for(level)
-        game = self.job.get("game") or {}
-        return {
-            "team_id": team["team_id"], "game_status": "running", "current_level": level,
-            "assignment_title": a["title"], "description": a["description"], "instruction": a["instruction"],
-            "criteria": a["criteria"], "time_limit": a.get("time_limit", 0),
-            "message_id": m["id"], "message_time": m["time"],
-            "ai_mode": "auto", "ai_auto_allowed": True,
-            "rubric": rubric, "rubric_status": "approved" if rubric else "none",
-            "clarifications": a.get("clarifications") or [],
-            "recent_attempts": self._recent(team, level, m, "antwoord"),
-            "recent_questions": self._recent(team, level, m, "vraag"),
-            "max_attempts": int(game.get("ai_max_attempts", 5)), "max_questions": int(game.get("ai_max_questions", 5)),
-            "escalation_open": False,
-            "progress": self.progress.get((team["team_id"], level)),
-            "messages": [{"id": x["id"], "sender": x["sender"], "time": x["time"], "text": x["text"]} for x in msgs[:i + 1]],
-        }
-
-    def _recent(self, team, level, message, intent):
-        """Beoordelingen van dit team op dit level in de 10 minuten vóór dit bericht, zoals aiRecentCounts()."""
-        now = _time(message["time"])
-        if now is None:
-            return 0
-        count = 0
-        for r in self.results.values():
-            if r["team_id"] == team["team_id"] and r["level"] == level and r["intent"] == intent and r["decision"] != "escalate":
-                t = _time(r["time"])
-                if t is not None and now - RECENT < t <= now:
-                    count += 1
-        return count
+        """De taak zoals aiPendingTasks() hem op dat moment had gegeven, in modus auto (build_task())."""
+        return build_task(self.job, self.assignments[level], self.rubric_for(level), team, level, msgs, i,
+                          self.progress.get((team["team_id"], level)), self.results)
 
     def _assess(self, team, level, msgs, i):
         task = self.build_task(team, level, msgs, i)
-        payload = self.pipeline.process(task, f"replay-{self.job_id}")
-        key = (team["team_id"], level)
-        if payload.get("intent") == "antwoord" and payload.get("progress"):
-            previous = (self.progress.get(key) or {}).get("aspects") or []
-            self.progress[key] = {"aspects": assessor.merge_progress(previous, payload["progress"]["aspects"], task["messages"]),
-                                  "summary": payload["progress"].get("summary") or (self.progress.get(key) or {}).get("summary", "")}
-        truth_value, truth_text = truth(team, level, msgs, i)
-        old = old_evaluation(team, msgs[i]["id"])
-        m = msgs[i]
-        self.results[(team["team_id"], m["id"])] = {
-            "team_id": team["team_id"], "level": level, "message_id": m["id"], "time": m["time"],
-            "intent": payload.get("intent"), "verdict": payload.get("verdict"), "decision": payload.get("decision"),
-            "reason": payload.get("reason", ""), "reply_text": payload.get("reply_text", ""),
-            "models": payload.get("models", []), "duration_ms": payload.get("duration_ms"),
-            "progress": [dict(a) for a in (self.progress.get(key) or {}).get("aspects", [])],
-            "truth": truth_value, "truth_text": truth_text, "old": old,
-            "category": category(payload.get("intent"), payload.get("verdict"), payload.get("decision"), truth_value),
-            "old_category": (category(old.get("intent"), old.get("verdict"), old.get("decision"), truth_value) if old else None),
-        }
+        self.results[(team["team_id"], msgs[i]["id"])] = assess_turn(self.pipeline, f"replay-{self.job_id}", task, team, level, msgs, i,
+                                                                     self.progress)
 
     # --- samenvatting -----------------------------------------------------------------------------------
 

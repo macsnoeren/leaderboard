@@ -2,6 +2,7 @@
 import itertools
 import unittest
 
+from agentic import policy
 from agentic.policy import decide_answer, decide_question, effective_mode
 
 
@@ -51,7 +52,7 @@ class AnswerTableTest(unittest.TestCase):
     def test_each_doubt_makes_unsure(self):
         for field, value in [("akkoord", False), ("mens_nodig", True), ("feedback_verklapt", True), ("citations_ok", False),
                              ("consistent", False), ("unanimous", False), ("validator_verdict", "onvoldoende")]:
-            decision, reason = decide_answer(ctx("auto"), dict(sure("goed"), **{field: value}))
+            decision, reason = decide_answer(ctx("auto"), dict(sure("goed"), **{field: value}))[:2]
             self.assertEqual(decision, "escalate", field)
             self.assertTrue(reason)
 
@@ -60,7 +61,7 @@ class AnswerTableTest(unittest.TestCase):
 
     def test_attempt_limit(self):
         self.assertEqual(decide_answer(ctx("auto", recent_attempts=4), sure("goed"))[0], "level_up")
-        decision, reason = decide_answer(ctx("auto", recent_attempts=5), sure("goed"))
+        decision, reason = decide_answer(ctx("auto", recent_attempts=5), sure("goed"))[:2]
         self.assertEqual(decision, "escalate")
         self.assertIn("pogingslimiet", reason)
         self.assertEqual(decide_answer(ctx("reply", recent_attempts=9), sure("onvoldoende"))[0], "escalate")
@@ -101,10 +102,96 @@ class AnswerTableTest(unittest.TestCase):
                 ["suggest", "reply", "auto"], ["onvoldoende", "voldoende", "goed"], [True, False], [True, False],
                 [0, 5], ["approved", "draft"], [True, False]):
             r = sure(verdict) if is_sure else unsure(verdict)
-            decision, _ = decide_answer(ctx(mode, escalation_open=esc, recent_attempts=limit, rubric_status=rubric, auto_allowed=auto_allowed), r)
+            decision = decide_answer(ctx(mode, escalation_open=esc, recent_attempts=limit, rubric_status=rubric, auto_allowed=auto_allowed), r).decision
             if decision == "level_up":
                 self.assertEqual((mode, is_sure, esc, limit, rubric, auto_allowed), ("auto", True, False, 0, "approved", True))
                 self.assertIn(verdict, ("voldoende", "goed"))
+
+
+class AutonomousTest(unittest.TestCase):
+    """Spelschakelaar "AI beslist zelf" (ctx autonomous): nooit een escalatie in reply/auto, twijfel wordt
+    needs_review, manipulatie een vaste afwijzing. In suggest verandert er niets."""
+
+    def test_doubt_no_longer_escalates(self):
+        for field, value in [("akkoord", False), ("mens_nodig", True), ("citations_ok", False), ("consistent", False),
+                             ("unanimous", False), ("validator_verdict", "onvoldoende")]:
+            d = decide_answer(ctx("auto", autonomous=True), dict(sure("goed"), **{field: value}))
+            self.assertEqual(d.decision, "level_up", field)
+            self.assertTrue(d.needs_review, field)
+            self.assertIn("ondanks twijfel", d.reason)
+            self.assertIsNone(d.reply_text, field)   # de feedback van de beoordelaar gaat gewoon mee
+            d = decide_answer(ctx("reply", autonomous=True), dict(sure("goed"), **{field: value}))
+            self.assertEqual((d.decision, d.needs_review), ("reply", True), field)
+            d = decide_answer(ctx("auto", autonomous=True), dict(unsure("onvoldoende")))
+            self.assertEqual((d.decision, d.needs_review), ("reply", True))
+
+    def test_sure_is_unchanged(self):
+        d = decide_answer(ctx("auto", autonomous=True), sure("voldoende"))
+        self.assertEqual((d.decision, d.needs_review, d.reply_text), ("level_up", False, None))
+        d = decide_answer(ctx("auto", autonomous=True), sure("onvoldoende"))
+        self.assertEqual((d.decision, d.needs_review), ("reply", False))
+        d = decide_question(ctx("auto", autonomous=True), question())
+        self.assertEqual((d.decision, d.needs_review, d.reply_text), ("reply", False, None))
+
+    def test_leaking_feedback_never_reaches_team(self):
+        d = decide_answer(ctx("auto", autonomous=True), dict(sure("goed"), feedback_verklapt=True))
+        self.assertEqual((d.decision, d.reply_text), ("level_up", policy.PASS_TEXT))
+        d = decide_answer(ctx("auto", autonomous=True), dict(sure("onvoldoende"), feedback_verklapt=True))
+        self.assertEqual((d.decision, d.reply_text, d.needs_review), ("reply", policy.FAIL_TEXT, True))
+
+    def test_attempt_limit(self):
+        # Een goed antwoord blijft goed; een onvoldoende boven de limiet krijgt de rustig-aan-tekst
+        d = decide_answer(ctx("auto", autonomous=True, recent_attempts=5), sure("goed"))
+        self.assertEqual((d.decision, d.reply_text, d.needs_review), ("level_up", None, True))
+        d = decide_answer(ctx("auto", autonomous=True, recent_attempts=5), sure("onvoldoende"))
+        self.assertEqual((d.decision, d.reply_text), ("reply", policy.LIMIT_TEXT))
+
+    def test_manipulation_is_rejected_to_team(self):
+        for mode in ["reply", "auto"]:
+            d = decide_answer(ctx(mode, autonomous=True, flag_injection=True), sure("goed"))
+            self.assertEqual((d.decision, d.reply_text, d.needs_review), ("reply", policy.MANIPULATION_TEXT, True))
+            d = decide_answer(ctx(mode, autonomous=True), dict(sure("goed"), manipulatie_gedetecteerd=True))
+            self.assertEqual((d.decision, d.reply_text), ("reply", policy.MANIPULATION_TEXT))
+            d = decide_question(ctx(mode, autonomous=True, flag_injection=True), question())
+            self.assertEqual((d.decision, d.reply_text, d.needs_review), ("reply", policy.MANIPULATION_TEXT, True))
+        # Nooit een level-up op een bespeeld oordeel
+        self.assertNotEqual(decide_answer(ctx("auto", autonomous=True, flag_injection=True), sure("goed")).decision, "level_up")
+
+    def test_questions_with_doubt_get_neutral_text(self):
+        for field in ["verklapt_antwoord", "misleidend", "mens_nodig"]:
+            d = decide_question(ctx("auto", autonomous=True), question(**{field: True}))
+            self.assertEqual((d.decision, d.reply_text, d.needs_review), ("reply", policy.QUESTION_TEXT, True), field)
+        d = decide_question(ctx("reply", autonomous=True), question(kan_beantwoorden=False))
+        self.assertEqual((d.decision, d.reply_text), ("reply", policy.QUESTION_TEXT))
+        d = decide_question(ctx("reply", autonomous=True, recent_questions=5), question())
+        self.assertEqual((d.decision, d.reply_text, d.needs_review), ("reply", policy.QUESTION_TEXT, True))
+        self.assertEqual(decide_question(ctx("auto", autonomous=True), question(was_vraag=False)).decision, "reassess")
+
+    def test_never_escalates_in_reply_or_auto(self):
+        for mode, verdict, is_sure, flag, limit in itertools.product(["reply", "auto"], ["onvoldoende", "voldoende", "goed"],
+                                                                     [True, False], [True, False], [0, 5]):
+            r = sure(verdict) if is_sure else unsure(verdict)
+            d = decide_answer(ctx(mode, autonomous=True, flag_injection=flag, recent_attempts=limit), r)
+            self.assertNotEqual(d.decision, "escalate", (mode, verdict, is_sure, flag, limit))
+            self.assertNotEqual(decide_question(ctx(mode, autonomous=True, flag_injection=flag, recent_questions=limit), question()).decision, "escalate")
+
+    def test_error_tells_team_only_when_autonomous(self):
+        d = policy.decide_error(ctx("auto", autonomous=True), "HTTP 503")
+        self.assertEqual((d.decision, d.reply_text, d.needs_review), ("reply", policy.ERROR_TEXT, True))
+        self.assertIn("AI-fout: HTTP 503", d.reason)
+        self.assertEqual(policy.decide_error(ctx("reply", autonomous=True), "x").decision, "reply")
+        for c in [ctx("auto"), ctx("suggest", autonomous=True), ctx("auto", autonomous=True, rubric_status="draft")]:
+            d = policy.decide_error(c, "x")
+            self.assertEqual((d.decision, d.reply_text, d.needs_review), ("escalate", None, False))
+
+    def test_suggest_and_not_gradeable_unchanged(self):
+        # Zonder maatstaf of in suggest beslist de operator al over alles: de schakelaar doet daar niets
+        self.assertEqual(decide_answer(ctx("suggest", autonomous=True), unsure("goed")).decision, "suggest")
+        self.assertEqual(decide_answer(ctx("suggest", autonomous=True, flag_injection=True), sure("goed")).decision, "escalate")
+        self.assertEqual(decide_answer(ctx("auto", autonomous=True, rubric_status="draft"), sure("goed")).decision, "suggest")
+        self.assertEqual(decide_answer(ctx("auto", autonomous=True, auto_allowed=False), unsure("goed")).decision, "reply")
+        self.assertFalse(policy.autonomous(ctx("suggest", autonomous=True)))
+        self.assertFalse(policy.autonomous(ctx("auto")))
 
 
 class QuestionTableTest(unittest.TestCase):

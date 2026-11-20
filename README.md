@@ -128,10 +128,18 @@ tegelijk iets sturen wacht het laatste team dus al snel 5 à 15 minuten.
   aanroepen per minuut.
 - De limieten per team (antwoorden en vragen per 10 minuten, in **Spelinstellingen**) voorkomen dat één team
   de wachtrij vult.
-- Een openstaande "Operator nodig"-melding bevriest normaal de AI voor dat team tot je hem afhandelt. Wil je
-  escalaties liever later nakijken, zet dan in **Spelinstellingen** *Escalaties blokkeren de AI niet* aan: de
-  AI gaat dan door met automatisch beoordelen en levelen, en gewone twijfel-escalaties blijven in het
-  **AI-logboek** staan. Bij mogelijke manipulatie of misleiding stopt de AI altijd wél.
+- Bij twijfel vraagt de AI normaal een operator ("Operator nodig") en doet ze voor dat team niets tot die
+  heeft gekeken. Wil je er niet bij hoeven zijn, zet dan in **Spelinstellingen** *AI beslist zelf (geen
+  operator nodig)* aan: in *Antwoorden* en *Automatisch* beslist de AI dan altijd op haar oordeel (voldoende
+  of goed = level-up in *Automatisch*, onvoldoende = feedback), krijgt een team dat de beoordeling probeert te
+  sturen een afwijzing, en gaat verklappende feedback nooit naar het team. Alles waar ze normaal een operator
+  bij had gehaald staat achteraf als **Nakijken** in het **AI-logboek** (filter *Alleen nakijken*) en als
+  tegel op het dashboard; markeren met *AI had gelijk/ongelijk* is het nakijken.
+- **De AI laten leren van jullie oordelen**: zet bij *AI had ongelijk* in het **AI-logboek** kort wat er mis was
+  (te streng, te soepel, …). Een **AI-leerronde** (in **Spelinstellingen**, of de knop in het AI-logboek) stelt
+  daarna per opdracht een aanpassing van de rubric voor, meet die op de bekende berichten en levert een rapport
+  bij **Taken**. Het voorstel staat bij de opdracht in **Opdrachten**: overnemen of verwerpen. Heeft de AI een
+  vraag over wat je bedoelde, dan staat die ook daar. Zie *Zo werkt de AI* en `agentic-service/README.md`.
 
 ## Testen
 
@@ -139,6 +147,7 @@ PHP-tests in `tests/` (exitcode ≠ 0 bij een fout), in Docker als PHP niet geï
 
 ```sh
 docker run --rm -v "$PWD":/app -w /app php:8.3-cli php tests/game_test.php
+docker run --rm -v "$PWD":/app -w /app php:8.3-cli php tests/schema_test.php   # setup.php + migrate.php op een lege database
 ```
 
 Zie de README's van de agent en de worker voor hun tests, en `CLAUDE.md` voor de architectuur en de

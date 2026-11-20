@@ -17,9 +17,10 @@ const WORKER_JOB_TYPES = [
     'backup_upload' => 'Backup uploaden',
     'restore' => 'Backup terugzetten',
     'ai_replay' => 'AI-replay (HTML)',
+    'ai_learn' => 'AI-leerronde (HTML)',
 ];
-// Deze taken voert de AI-agent uit (via api.php), niet de worker
-const AGENT_JOB_TYPES = ['ai_replay'];
+// Deze taken voert de AI-agent uit (via api.php), niet de worker; zelfde lijst als AGENT_TYPES in worker-service/worker/db.py
+const AGENT_JOB_TYPES = ['ai_replay', 'ai_learn'];
 // Alleen voor beheerders: een import maakt een spel, de rest raakt de hele omgeving
 const WORKER_ADMIN_JOBS = ['game_import', 'backup', 'backup_upload', 'restore'];
 const WORKER_JOB_AUDIT = [
@@ -30,6 +31,7 @@ const WORKER_JOB_AUDIT = [
     'backup_upload' => 'BACKUP_UPLOAD',
     'restore' => 'BACKUP_RESTORE',
     'ai_replay' => 'AI_REPLAY_CREATE',
+    'ai_learn' => 'AI_LEARN_CREATE',
 ];
 const WORKER_STATUS_LABELS = [
     'queued' => 'in wachtrij',
@@ -148,6 +150,10 @@ function jobDescription(array $job): string {
         case 'ai_replay':
             $n = count((array)($p['team_ids'] ?? []));
             return $n . ' team' . ($n === 1 ? '' : 's') . (!empty($p['new_rubric']) ? ', met nieuwe rubric' : ', met de huidige rubric');
+        case 'ai_learn':
+            $numbers = array_map('intval', (array)($p['assignments'] ?? []));
+            return !$numbers ? 'Alle opdrachten' : (count($numbers) === 1 ? 'Opdracht ' : 'Opdrachten ') . implode(', ', $numbers)
+                . (!empty($p['round']) && (int)$p['round'] > 1 ? ' (vervolgronde na een antwoord)' : '');
     }
     return '';
 }

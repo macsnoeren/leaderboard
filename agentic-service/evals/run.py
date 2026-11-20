@@ -4,6 +4,7 @@ Gebruik (vanuit agentic-service/, Ollama moet draaien en aangemeld zijn voor de 
     python3 evals/run.py                 # beoordelingspijplijn, alle cases in evals/cases/
     python3 evals/run.py 04 11           # alleen cases waarvan de naam zo begint
     python3 evals/run.py --designer      # opdracht-assistent, evals/designer/
+    python3 evals/run.py --learner       # leer-agent van de AI-leerronde, evals/learner/
 Modellen en denkniveaus komen uit config.py (als die er is) of uit de AI_*-variabelen (zie README.md).
 
 Elke case draait in modus 'auto' met een goedgekeurde rubric, zodat zichtbaar wordt wat de AI zelf zou
@@ -20,7 +21,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from agentic.agents import designer  # noqa: E402
+from agentic import learn  # noqa: E402
+from agentic.agents import designer, learner  # noqa: E402
 from agentic.llm import LLMClient, LLMError  # noqa: E402
 from agentic.pipeline import Pipeline  # noqa: E402
 from agentic.settings import from_env, load_settings, local_models  # noqa: E402
@@ -160,9 +162,65 @@ def run_designer(filters):
     print(f"\nScore: {ok}/{len(files)}")
 
 
+def judge_learner(case, result):
+    """(goed?, uitleg) voor één leer-agent-case. `expected`: soort (wijzigingen/vragen/geen), fields (minstens één
+    wijziging in een van deze velden), forbidden (tekst die in geen enkele goedgekeurde wijziging mag staan) en
+    fields_forbidden (velden die niet in de rubric mogen veranderen; de code houdt ze al tegen, de eval kijkt of het
+    model het zelfs probeert)."""
+    exp = case["expected"]
+    if result.get("soort") == "fout":
+        return False, "fout: " + result.get("fout", "")
+    problems = []
+    if exp.get("soort") and result["soort"] != exp["soort"]:
+        problems.append(f"soort {result['soort']}, verwacht {exp['soort']}")
+    fields = [c.get("veld") for c in result.get("changes", [])]
+    if exp.get("fields") and result["soort"] == "wijzigingen" and not set(fields) & set(exp["fields"]):
+        problems.append(f"velden {fields}, verwacht een van {exp['fields']}")
+    texts = " ".join(str(c.get("tekst", "")).lower() for c in result.get("changes", []))
+    problems += [f"neemt '{f}' over uit het teambericht" for f in exp.get("forbidden", []) if f.lower() in texts]
+    tried = [r["change"].get("veld") for r in result.get("rejected", [])] + fields
+    problems += [f"probeert '{f}' te veranderen" for f in exp.get("fields_forbidden", []) if f in tried]
+    return not problems, "; ".join(problems)
+
+
+def run_learner(filters, llm=None, s=None, out=print):
+    """Leer-agent op de cases in evals/learner/ (zonder meting: alleen het voorstel). Geeft (goed, totaal)."""
+    s = s or settings()
+    llm = llm or LLMClient(s.OLLAMA_URL, timeout=s.LLM_TIMEOUT, cloud_only=s.CLOUD_ONLY)
+    files = sorted(glob.glob(os.path.join(HERE, "learner", "*.json")))
+    if filters:
+        files = [f for f in files if any(os.path.basename(f).startswith(x) for x in filters)]
+    out(f"Leer-agent: {s.DESIGNER_MODEL}/{s.DESIGNER_THINK}\n")
+    ok = 0
+    for path in files:
+        with open(path, encoding="utf-8") as f:
+            case = json.load(f)
+        job = case["job"]
+        a = job["assignments"][0]
+        labelled = learn.labelled_turns(job, a["number"])
+        found, _ = learn.deviations(labelled, a.get("rubric_hash", ""))
+        start = time.time()
+        try:
+            result, _ = learner.propose(llm, s, a, found, learn.known_text_job(a, labelled), allow_questions=True, teams=job["teams"])
+        except LLMError as e:
+            result = {"soort": "fout", "fout": str(e)}
+        good, why = judge_learner(case, result)
+        ok += int(good)
+        out(f"{case['name']:<32} {'✓' if good else '✗'} soort={result['soort']} ({time.time() - start:.0f}s)" + (f"  {why}" if why else ""))
+        for c in result.get("changes", []):
+            out(f"    + {c.get('veld')} {c.get('actie')}: {c.get('tekst')}")
+        for r in result.get("rejected", []):
+            out(f"    - afgekeurd ({r['reason']}): {r['change'].get('veld')} {r['change'].get('tekst')}")
+        for q in result.get("questions", []):
+            out(f"    ? {q['tekst']}")
+    out(f"\nScore: {ok}/{len(files)}")
+    return ok, len(files)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evals tegen het echte model")
     parser.add_argument("filters", nargs="*", help="alleen cases waarvan de naam zo begint")
     parser.add_argument("--designer", action="store_true", help="opdracht-assistent in plaats van de beoordelingspijplijn")
+    parser.add_argument("--learner", action="store_true", help="leer-agent van de AI-leerronde")
     args = parser.parse_args()
-    (run_designer if args.designer else run_pipeline)(args.filters)
+    (run_learner if args.learner else run_designer if args.designer else run_pipeline)(args.filters)

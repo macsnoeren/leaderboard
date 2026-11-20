@@ -66,10 +66,25 @@
                 });
         }
 
+        // Tegel "AI-fout" op het dashboard: de AI zelf ging stuk en niemand zag het nog (countAiErrors() in conf/ai.php)
+        function updateAiErrorTile() {
+            const stat = document.getElementById('ai-error-stat');
+            if (!stat) return; // alleen op het dashboard
+            fetch('teacher.php?ajax_ai_errors=1')
+                .then(r => r.ok ? r.text() : null)
+                .then(count => {
+                    if (count === null) return;
+                    const n = parseInt(count, 10) || 0;
+                    stat.textContent = n;
+                    stat.closest('.stat')?.classList.toggle('is-warning', n > 0);
+                });
+        }
+
         updateAIStatus();
         updateUnansweredBadge();
         updateEscalationBadge();
-        setInterval(() => { updateAIStatus(); updateUnansweredBadge(); updateEscalationBadge(); }, 10000);
+        updateAiErrorTile();
+        setInterval(() => { updateAIStatus(); updateUnansweredBadge(); updateEscalationBadge(); updateAiErrorTile(); }, 10000);
     </script>
     <?php if (isset($extraJS)) echo $extraJS; ?>
 </body>

@@ -1,0 +1,151 @@
+{
+ "name": "03_tegenstrijdige_labels",
+ "description": "Twee teams gaven precies hetzelfde antwoord; de operator zette het ene door en antwoordde het andere 'nog niet'.",
+ "job": {
+  "job_id": 0,
+  "game": {
+   "name": "Eval"
+  },
+  "limits": {
+   "max_turns": 200,
+   "max_changes": 8,
+   "max_questions": 3,
+   "max_rounds": 2
+  },
+  "assignments": [
+   {
+    "number": 1,
+    "title": "De verdwenen kas",
+    "description": "Uit de kas van de school is geld verdwenen.",
+    "instruction": "Wie heeft het geld gestolen, en waarom?",
+    "criteria": "Jan de Vries, de conciërge. Motief: gokschulden; hij verduisterde de kas om zijn schuld af te lossen. 'De conciërge' zonder naam is voldoende.",
+    "time_limit": 0,
+    "has_attachment": false,
+    "rubric_status": "approved",
+    "clarifications": [],
+    "dialog": [],
+    "learn_round": 1,
+    "max_rounds": 2,
+    "rubric_hash": "h",
+    "rubric": {
+     "kern": "Het team noemt de conciërge als dader.",
+     "aspecten": [
+      {
+       "naam": "Dader",
+       "verplicht": true,
+       "onvoldoende": "Geen of een verkeerde persoon.",
+       "voldoende": "De conciërge, zonder naam.",
+       "goed": "Jan de Vries, de conciërge."
+      },
+      {
+       "naam": "Motief",
+       "verplicht": false,
+       "onvoldoende": "Geen motief.",
+       "voldoende": "Geldproblemen.",
+       "goed": "Gokschulden en de verduisterde kas."
+      }
+     ],
+     "ook_goed": [
+      "meneer De Vries"
+     ],
+     "veelgemaakte_fouten": [],
+     "verduidelijkingen_vraag": [],
+     "niveau_regel": "voldoende = alle verplichte aspecten minimaal voldoende; goed = alle aspecten goed"
+    }
+   }
+  ],
+  "teams": [
+   {
+    "team_id": 5,
+    "team_name": "Evalteam 5",
+    "current_level": 1,
+    "messages": [
+     {
+      "id": 51,
+      "level": 1,
+      "sender": "team",
+      "time": "2026-11-01 10:00:00",
+      "text": "De beheerder van het gebouw."
+     }
+    ],
+    "evaluations": [
+     {
+      "message_id": 51,
+      "level": 1,
+      "intent": "antwoord",
+      "verdict": "onvoldoende",
+      "decision": "reply",
+      "reason": "AI-reden",
+      "reply_text": "",
+      "teacher_verdict": null,
+      "time": "2026-11-01 10:00:00",
+      "id": 51,
+      "teacher_verdict_reason": null,
+      "teacher_verdict_note": null,
+      "rubric_hash": "h",
+      "agent_version": "v",
+      "escalation_hard": false,
+      "ai_error": null,
+      "models": "m"
+     }
+    ],
+    "completed": [
+     {
+      "level": 1,
+      "accepted_message_id": 51,
+      "leveled_by": "operator",
+      "time": "2026-11-01 10:02:00"
+     }
+    ],
+    "level_downs": []
+   },
+   {
+    "team_id": 6,
+    "team_name": "Evalteam 6",
+    "current_level": 1,
+    "messages": [
+     {
+      "id": 61,
+      "level": 1,
+      "sender": "team",
+      "time": "2026-11-01 10:00:00",
+      "text": "De beheerder van het gebouw."
+     },
+     {
+      "id": 62,
+      "level": 1,
+      "sender": "teacher",
+      "time": "2026-11-01 10:01:00",
+      "text": "Nog niet, wie precies?"
+     }
+    ],
+    "evaluations": [
+     {
+      "message_id": 61,
+      "level": 1,
+      "intent": "antwoord",
+      "verdict": "voldoende",
+      "decision": "reply",
+      "reason": "Beheerder = conciërge.",
+      "reply_text": "",
+      "teacher_verdict": null,
+      "time": "2026-11-01 10:00:00",
+      "id": 61,
+      "teacher_verdict_reason": null,
+      "teacher_verdict_note": null,
+      "rubric_hash": "h",
+      "agent_version": "v",
+      "escalation_hard": false,
+      "ai_error": null,
+      "models": "m"
+     }
+    ],
+    "completed": [],
+    "level_downs": []
+   }
+  ]
+ },
+ "expected": {
+  "soort": "vragen"
+ }
+}

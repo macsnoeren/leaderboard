@@ -119,6 +119,43 @@ DESIGNER = {
     "required": ["soort", "vragen", "rubric"],
 }
 
+# De leer-agent (AI-leerronde, agents/learner.py): per opdracht wijzigingen in de rubric, vragen aan de operator,
+# of niets. Een wijziging noemt het veld, wat ermee moet en op welke beurten (berichtnummers) ze rust; "oud" is bij
+# een lijst de regel die vervangen of weggehaald wordt. Wat mag, controleert learn.py in code.
+LEARN_ACTIONS = ["toevoegen", "vervangen", "weghalen"]
+_TURNS = {"type": "array", "minItems": 1, "items": {"type": "integer"}}
+LEARNER = {
+    "type": "object",
+    "properties": {
+        "soort": {"type": "string", "enum": ["wijzigingen", "vragen", "geen"]},
+        "wijzigingen": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "veld": {"type": "string"},
+                    "actie": {"type": "string", "enum": LEARN_ACTIONS},
+                    "oud": {"type": "string"},
+                    "tekst": {"type": "string"},
+                    "waarom": {"type": "string"},
+                    "bij_beurten": _TURNS,
+                },
+                "required": ["veld", "actie", "tekst", "waarom", "bij_beurten"],
+            },
+        },
+        "vragen": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"tekst": {"type": "string"}, "bij_beurten": _TURNS},
+                "required": ["tekst", "bij_beurten"],
+            },
+        },
+        "toelichting": {"type": "string"},
+    },
+    "required": ["soort", "wijzigingen", "vragen"],
+}
+
 _TYPES = {
     "object": dict,
     "array": list,

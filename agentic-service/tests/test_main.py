@@ -50,6 +50,7 @@ def make_service(tasks=None, jobs=None, model_ok=True):
     api.claim_task.side_effect = claim_task
     api.claim_design.return_value = True
     api.claim_replay.return_value = None
+    api.claim_learn.return_value = None
     api.submit_evaluation.side_effect = submit_evaluation
     api.submit_design.side_effect = lambda p: calls.append(("submit_design", p["assignment_id"])) or {}
     llm = mock.Mock()
@@ -152,6 +153,16 @@ class MainTest(unittest.TestCase):
         service.process_tasks()
         self.assertEqual(api.submit_evaluation.call_args.args[0]["decision"], "escalate")
 
+    def test_internal_error_in_autonomous_game_tells_team(self):
+        from agentic import policy
+        service, api, _ = make_service([make_task(team_id=1, ai_mode="auto", autonomous=True)])
+        service.pipeline = mock.Mock()
+        service.pipeline.process.side_effect = KeyError("kapot")
+        service.process_tasks()
+        payload = api.submit_evaluation.call_args.args[0]
+        self.assertEqual((payload["decision"], payload["reply_text"], payload["needs_review"]), ("reply", policy.ERROR_TEXT, True))
+        self.assertIn("interne fout", payload["error"])  # los veld, zodat de operator de fout ook ziet
+
     def test_cancelled_task_is_not_submitted(self):
         from agentic.pipeline import TaskCancelled
         service, api, _ = make_service([make_task(team_id=1)])
@@ -244,6 +255,90 @@ class ReplayLoopTest(unittest.TestCase):
         api.heartbeat.side_effect = lambda ok: service.stop_event.set()
         service.run()
         self.assertIn("gestopt", api.submit_replay.call_args.kwargs["error"])
+
+
+class FakeLearn(FakeReplay):
+    """Een leerronde met `n` stappen, met voorstellen en vragen zoals LearnRun ze inlevert."""
+    def proposals(self):
+        return [{"assignment_number": 1, "base_hash": "h", "rubric": {"kern": "k"}, "changes": [], "measured": {}, "first": False}]
+
+    def questions(self):
+        return [{"assignment_number": 2, "questions": [{"tekst": "Telt X?", "bij_beurten": [5]}]}]
+
+
+class LearnLoopTest(unittest.TestCase):
+    def service(self, **fake):
+        service, api, calls = make_service()
+        api.claim_learn.side_effect = [{"job_id": 12}, None]
+        api.learn_progress.return_value = True
+        api.replay_progress.return_value = True
+        for name, value in (("main.LearnRun", mock.Mock(side_effect=lambda job, llm, settings: FakeLearn(job, llm, settings, **fake))),
+                            ("main.ReplayRun", mock.Mock(side_effect=lambda job, llm, settings: FakeReplay(job, llm, settings, n=5))),
+                            ("main.render_learn", mock.Mock(return_value="<html>leerronde</html>")),
+                            ("main.render_replay", mock.Mock(return_value="<html>replay</html>"))):
+            patcher = mock.patch(name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return service, api, calls
+
+    def test_learn_runs_after_teams_and_submits_report_with_proposals(self):
+        service, api, calls = self.service()
+        service.run_once()
+        self.assertEqual([c.args for c in api.learn_progress.call_args_list], [(12, 33, "stap 1"), (12, 66, "stap 2"), (12, 100, "stap 3")])
+        kwargs = api.submit_learn.call_args.kwargs
+        self.assertEqual(kwargs["html"], "<html>leerronde</html>")
+        self.assertEqual([p["assignment_number"] for p in kwargs["proposals"]], [1])
+        self.assertEqual(kwargs["questions"][0]["assignment_number"], 2)
+        self.assertIsNone(service.learn)
+
+    def test_learn_in_slices_between_team_messages(self):
+        service, api, calls = self.service(n=5)
+        ticks = iter([0, 10, 70])
+        self.assertTrue(service.process_learn(clock=lambda: next(ticks)))
+        self.assertEqual(api.learn_progress.call_count, 2)
+        api.submit_learn.assert_not_called()
+        api.queue.append(make_task(team_id=3))
+        service.run_once()  # eerst het team, dan verder met de leerronde
+        self.assertEqual(calls[1], ("process", 3))
+        api.submit_learn.assert_called_once()
+
+    def test_running_replay_blocks_claiming_a_learn(self):
+        service, api, _ = self.service()
+        api.claim_replay.side_effect = [{"job_id": 9}, None]
+        ticks = iter([0, 70])
+        service.process_replay(clock=lambda: next(ticks))
+        self.assertIsNotNone(service.replay)
+        self.assertFalse(service.process_learn())
+        api.claim_learn.assert_not_called()
+        service.run_once()  # de replay wordt afgemaakt, pas daarna een leerronde
+        api.submit_replay.assert_called_once()
+
+    def test_running_learn_blocks_a_replay(self):
+        service, api, _ = self.service(n=5)
+        service.process_learn(clock=iter([0, 70]).__next__)
+        self.assertFalse(service.process_replay())
+        api.claim_replay.assert_not_called()
+
+    def test_409_stops_without_submitting(self):
+        service, api, _ = self.service()
+        api.learn_progress.return_value = False
+        self.assertFalse(service.process_learn())
+        api.submit_learn.assert_not_called()
+        self.assertIsNone(service.learn)
+
+    def test_exception_submits_error_and_agent_continues(self):
+        service, api, _ = self.service(fail_at=1)
+        service.process_learn()
+        self.assertIn("Interne fout", api.submit_learn.call_args.kwargs["error"])
+        self.assertIsNone(service.learn)
+        service.run_once()  # draait gewoon door
+
+    def test_stopping_agent_fails_the_learn(self):
+        service, api, _ = self.service(n=5)
+        service.process_learn(clock=iter([0, 61]).__next__)
+        api.heartbeat.side_effect = lambda ok: service.stop_event.set()
+        service.run()
+        self.assertIn("gestopt", api.submit_learn.call_args.kwargs["error"])
 
 
 class MaintenanceTest(unittest.TestCase):

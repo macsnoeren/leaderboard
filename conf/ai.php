@@ -111,7 +111,7 @@ function updateGameAiSettings(PDO $db, int $gameId, string $mode, int $maxAttemp
        ->execute([$mode, $maxAttempts, $maxQuestions, $gradeWithoutRubric ? 1 : 0, $escalationNonblocking ? 1 : 0, $gameId]);
     logAudit($db, $userId, 'GAME_AI_SETTINGS', "AI-instellingen van spel #$gameId: standaardmodus $mode, max. $maxAttempts pogingen en $maxQuestions vragen per 10 minuten"
         . ', zonder rubric op de criteria: ' . ($gradeWithoutRubric ? 'aan' : 'uit')
-        . ', escalaties blokkeren niet: ' . ($escalationNonblocking ? 'aan' : 'uit'));
+        . ', AI beslist zelf: ' . ($escalationNonblocking ? 'aan' : 'uit'));
     return null;
 }
 
@@ -236,6 +236,41 @@ function decodeRubric(?string $json): ?array {
 }
 
 /**
+ * Vingerafdruk van een rubric: sha256 over de genormaliseerde JSON (normalizeRubric() zet de sleutels in een vaste
+ * volgorde en haalt witruimte weg), zodat dezelfde rubric altijd dezelfde hash heeft. Geen rubric: ''.
+ * De hash gaat met elke taak naar de agent en terug bij de beoordeling (ai_evaluations.rubric_hash): zo weet de
+ * AI-leerronde tegen welke rubric een bericht beoordeeld is, ook als de rubric intussen veranderd is.
+ */
+function rubricHash(?array $rubric): string {
+    if (!$rubric) {
+        return '';
+    }
+    return hash('sha256', json_encode(normalizeRubric($rubric), JSON_UNESCAPED_UNICODE));
+}
+
+// Waar een versie in ai_rubric_versions vandaan komt
+const RUBRIC_VERSION_SOURCES = ['operator', 'assistent', 'leerronde', 'kopie'];
+
+/**
+ * Bewaart een opgeslagen rubric als versie (geschiedenis voor de leerronde en het rapport). Geen nieuwe rij als de
+ * laatste versie van deze opdracht dezelfde hash heeft (opnieuw opslaan zonder wijziging). True = nieuwe rij.
+ */
+function recordRubricVersion(PDO $db, int $gameId, int $assignmentId, array $rubric, string $source, ?int $jobId, ?int $userId): bool {
+    if (!in_array($source, RUBRIC_VERSION_SOURCES, true)) {
+        throw new InvalidArgumentException("Onbekende bron van een rubricversie: $source");
+    }
+    $hash = rubricHash($rubric);
+    $stmt = $db->prepare("SELECT hash FROM ai_rubric_versions WHERE assignment_id = ? ORDER BY id DESC LIMIT 1");
+    $stmt->execute([$assignmentId]);
+    if ($stmt->fetchColumn() === $hash) {
+        return false;
+    }
+    $db->prepare("INSERT INTO ai_rubric_versions (game_id, assignment_id, hash, rubric_json, source, job_id, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))")
+       ->execute([$gameId, $assignmentId, $hash, json_encode(normalizeRubric($rubric), JSON_UNESCAPED_UNICODE), $source, $jobId, $userId]);
+    return true;
+}
+
+/**
  * Een rubric uit het formulier in assignments.php (tabel + lijstvelden, één regel per item).
  * Een helemaal leeg formulier geeft null (= geen rubric).
  */
@@ -290,6 +325,7 @@ function saveRubric(PDO $db, int $assignmentId, int $gameId, ?array $rubric, ?in
     }
     $json = json_encode(normalizeRubric($rubric), JSON_UNESCAPED_UNICODE);
     $db->prepare("UPDATE assignments SET ai_rubric = ?, ai_rubric_status = 'draft' WHERE id = ? AND game_id = ?")->execute([$json, $assignmentId, $gameId]);
+    recordRubricVersion($db, $gameId, $assignmentId, $rubric, $source, null, $userId);
     logAudit($db, $userId, 'ASSIGNMENT_RUBRIC_SAVE', "Rubric van opdracht #{$assignment['assignment_number']} (ID $assignmentId, spel #$gameId) opgeslagen als concept ($source)");
     return null;
 }
@@ -367,19 +403,18 @@ function hasOpenEscalation(PDO $db, int $teamId, int $level): bool {
 }
 
 /**
- * Blokkeert een openstaande escalatie de AI voor dit team/level? Normaal (spel zonder de schakelaar) blokkeert
- * ELKE open escalatie: de AI doet niets tot een operator hem afhandelt. Staat `ai_escalation_nonblocking` aan,
- * dan blokkeert alleen een HARDE escalatie nog (mogelijke manipulatie/misleiding, `escalation_hard = 1`); een
- * gewone twijfel-escalatie blijft wel als melding in het logboek staan, maar houdt de AI niet meer tegen.
+ * Blokkeert een openstaande escalatie de AI voor dit team/level? Normaal blokkeert ELKE open escalatie: de AI
+ * doet niets tot een operator hem afhandelt. Staat de spelschakelaar "AI beslist zelf" aan
+ * (`games.ai_escalation_nonblocking`, $autonomous), dan blokkeert NIETS meer: de agent maakt in die modus geen
+ * escalaties meer (policy.autonomous() in de agent), en wat er nog aan oude of foutmeldings-escalaties open
+ * staat (een modelfout blijft een escalatie) mag het team niet tegenhouden. Een open escalatie blijft wel als
+ * melding in Berichten en het logboek staan.
  */
-function aiEscalationBlocks(PDO $db, int $teamId, int $level, bool $nonblocking): bool {
-    if (!$nonblocking) {
-        return hasOpenEscalation($db, $teamId, $level);
+function aiEscalationBlocks(PDO $db, int $teamId, int $level, bool $autonomous): bool {
+    if ($autonomous) {
+        return false;
     }
-    $stmt = $db->prepare("SELECT 1 FROM ai_evaluations WHERE team_id = ? AND assignment_number = ?
-        AND decision = 'escalate' AND resolved_at IS NULL AND escalation_hard = 1 LIMIT 1");
-    $stmt->execute([$teamId, $level]);
-    return (bool)$stmt->fetchColumn();
+    return hasOpenEscalation($db, $teamId, $level);
 }
 
 function getTeamProgress(PDO $db, int $teamId, int $level): ?array {
@@ -398,8 +433,13 @@ function getTeamProgress(PDO $db, int $teamId, int $level): ?array {
     ];
 }
 
+/**
+ * De dialoog met de opdracht-assistent (kind 'design'): gaat als verduidelijking naar de beoordelaar en terug naar de
+ * assistent. Vragen van de AI-leerronde (kind 'learn') horen er bewust niet bij: een antwoord daarop mag het lopende
+ * spel pas veranderen via een rubric die gemeten en door een operator overgenomen is (assignmentDialogAll()).
+ */
 function assignmentDialog(PDO $db, int $assignmentId): array {
-    $stmt = $db->prepare("SELECT id, role, message, created_at FROM assignment_ai_dialog WHERE assignment_id = ? ORDER BY id ASC");
+    $stmt = $db->prepare("SELECT id, role, message, created_at FROM assignment_ai_dialog WHERE assignment_id = ? AND COALESCE(kind, 'design') = 'design' ORDER BY id ASC");
     $stmt->execute([$assignmentId]);
     return $stmt->fetchAll(PDO::FETCH_ASSOC);
 }
@@ -462,7 +502,11 @@ function aiPendingTasks(PDO $db, ?int $limit = null): array {
             'ai_mode' => $row['ai_mode'] ?: 'suggest',
             'ai_auto_allowed' => (int)$row['ai_auto_allowed'] === 1,
             'grade_without_rubric' => (int)($row['ai_grade_without_rubric'] ?? 0) === 1,
+            // "AI beslist zelf": de agent escaleert dan niet meer maar beslist met needs_review (policy.autonomous())
+            'autonomous' => (int)($row['ai_escalation_nonblocking'] ?? 0) === 1,
             'rubric' => decodeRubric($row['ai_rubric']),
+            // Terug bij submit_evaluation: tegen welke rubric deze beoordeling liep (ai_evaluations.rubric_hash)
+            'rubric_hash' => rubricHash(decodeRubric($row['ai_rubric'])),
             'rubric_status' => $row['ai_rubric_status'] ?: 'none',
             'clarifications' => array_map(function ($d) {
                 return ['role' => $d['role'], 'message' => $d['message']];
@@ -611,7 +655,8 @@ function aiGradeable(array $ctx): bool {
 
 /**
  * Bijgestelde beslissing. $ctx: game_status, ai_mode, ai_auto_allowed, rubric_status, escalation_open,
- * grade_without_rubric (spelschakelaar), has_criteria (opdracht heeft een modelantwoord).
+ * grade_without_rubric (spelschakelaar), has_criteria (opdracht heeft een modelantwoord), hard_flag (het
+ * voorfilter of de validator zag manipulatie), autonomous (spelschakelaar "AI beslist zelf").
  * De uitkomst is nooit hoger dan gevraagd (ignored < suggest < reply < level_up); escalate blijft escalate.
  */
 function allowedDecision(array $ctx, string $requested): string {
@@ -634,6 +679,15 @@ function allowedDecision(array $ctx, string $requested): string {
     if (!in_array($mode, ['reply', 'auto'], true) || $status !== 'running'
         || !aiGradeable($ctx) || !empty($ctx['escalation_open'])) {
         $max = 'suggest';
+    }
+    // Manipulatie: nooit een level-up op een mogelijk bespeeld oordeel. Normaal hoort dit een escalatie te zijn
+    // (de agent doet dat zelf); vraagt de agent toch iets anders, dan hooguit een suggestie. Met "AI beslist
+    // zelf" stuurt de agent het team een vaste afwijzing: een reactie mag dan, een level-up nog steeds niet.
+    if (!empty($ctx['hard_flag'])) {
+        $cap = empty($ctx['autonomous']) ? 'suggest' : 'reply';
+        if (AI_DECISION_RANK[$cap] < AI_DECISION_RANK[$max]) {
+            $max = $cap;
+        }
     }
     return AI_DECISION_RANK[$requested] <= AI_DECISION_RANK[$max] ? $requested : $max;
 }
@@ -827,14 +881,18 @@ function submitEvaluation(PDO $db, array $p): array {
         $assignment = $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
         $stale = $assignment === null;
     }
-    // Zacht (gewone twijfel) of hard (mogelijke manipulatie/misleiding)? Dat bepaalt of een open escalatie later
-    // nog blokkeert als het spel op niet-blokkerend staat. Hard = voorfilter-injectie of de validator die
-    // manipulatie zag; de rest (twijfel, limieten, modelfout) is zacht.
+    // Hard = het voorfilter zag injectie of de validator manipulatie. Zo'n beoordeling krijgt escalation_hard = 1
+    // (zichtbaar in het logboek) en mag nooit een level-up worden, wat de agent ook vraagt (allowedDecision()).
+    // De validator-uitvoer kan genest zijn ({"vraag": …, "antwoord": …}) als een vraag alsnog als antwoord is
+    // beoordeeld; de vlag staat dan in het antwoord-deel.
     $prefilter = is_array($p['prefilter'] ?? null) ? $p['prefilter'] : [];
     $validatorOut = is_array($p['validator_json'] ?? null) ? $p['validator_json'] : [];
-    $escalationHard = !empty($prefilter['flag_injection']) || !empty($validatorOut['manipulatie_gedetecteerd']);
-    $nonblocking = (int)($team['ai_escalation_nonblocking'] ?? 0) === 1;
-    $escalationOpen = !$stale && aiEscalationBlocks($db, $teamId, $level, $nonblocking);
+    $validatorAnswer = is_array($validatorOut['antwoord'] ?? null) ? $validatorOut['antwoord'] : $validatorOut;
+    $validatorAnswer = is_array($validatorAnswer['output'] ?? null) ? $validatorAnswer['output'] : $validatorAnswer;
+    $escalationHard = !empty($prefilter['flag_injection']) || !empty($validatorAnswer['manipulatie_gedetecteerd']);
+    // Spelschakelaar "AI beslist zelf": niets blokkeert, de agent escaleert niet meer (zie aiEscalationBlocks())
+    $autonomous = (int)($team['ai_escalation_nonblocking'] ?? 0) === 1;
+    $escalationOpen = !$stale && aiEscalationBlocks($db, $teamId, $level, $autonomous);
     $decision = $stale ? 'stale' : allowedDecision([
         'game_status' => $team['game_status'],
         'ai_mode' => $team['ai_mode'] ?: 'suggest',
@@ -843,7 +901,16 @@ function submitEvaluation(PDO $db, array $p): array {
         'grade_without_rubric' => (int)($team['ai_grade_without_rubric'] ?? 0) === 1,
         'has_criteria' => trim((string)($assignment['criteria'] ?? '')) !== '',
         'escalation_open' => $escalationOpen,
+        'hard_flag' => $escalationHard,
+        'autonomous' => $autonomous,
     ], $requested);
+    // De agent ging door waar hij normaal een operator had gevraagd (alleen met "AI beslist zelf"): markering
+    // voor het nakijken achteraf in ai_log.php. Alleen zinvol bij iets dat het team bereikte of een level
+    // veranderde; een suggestie of escalatie ziet de operator toch al.
+    $needsReview = !$stale && !empty($p['needs_review']) && in_array($decision, ['reply', 'level_up'], true);
+    // De AI zelf ging stuk (model, ongeldige uitvoer, crash in de agent): los bewaard, zodat de operator het ziet
+    // op de tegel "AI-fout" en in ai_log.php?fout=1, ook als het team met "AI beslist zelf" alleen een melding kreeg
+    $aiError = aiString($p['error'] ?? '', 500);
 
     $replyText = aiString($p['reply_text'] ?? '');
     $reason = aiString($p['reason'] ?? '');
@@ -852,16 +919,29 @@ function submitEvaluation(PDO $db, array $p): array {
     }
     $models = is_array($p['models'] ?? null) ? implode(', ', array_filter($p['models'], 'is_string')) : aiString($p['models'] ?? '', 500);
     $models = textCut($models, 500);
+    // Tegen welke rubric de agent beoordeelde: de hash uit de taak (klopt ook als de rubric tijdens de beoordeling
+    // veranderde). Zonder veld (een oudere agent) de hash van de rubric van nu. '' = er was geen rubric.
+    if (is_string($p['rubric_hash'] ?? null) && preg_match('/^([0-9a-f]{64})?$/', $p['rubric_hash'])) {
+        $rubricHash = $p['rubric_hash'];
+    } else {
+        $stmt = $db->prepare("SELECT ai_rubric FROM assignments WHERE game_id = ? AND assignment_number = ?");
+        $stmt->execute([(int)$team['game_id'], $level]);
+        $rubricHash = rubricHash(decodeRubric(($stmt->fetchColumn() ?: null)));
+    }
+    // Hash over de prompts van de agent: is een afwijking van vóór een promptwijziging?
+    $agentVersion = aiString($p['agent_version'] ?? '', 64);
 
     $db->prepare("INSERT INTO ai_evaluations (game_id, team_id, team_name, assignment_number, message_id, intent, intent_json, helper_json,
-                  assessor_json, validator_json, verdict, decision, reason, reply_text, escalation_reason, agent_id, models, duration_ms, escalation_hard, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))")
+                  assessor_json, validator_json, verdict, decision, reason, reply_text, escalation_reason, agent_id, models, duration_ms, escalation_hard, needs_review, ai_error,
+                  rubric_hash, agent_version, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))")
        ->execute([(int)$team['game_id'], $teamId, $team['team_name'], $level, $messageId, $intent,
                   aiJson($p['intent_json'] ?? null), aiJson($p['helper_json'] ?? null), aiJson($p['assessor_json'] ?? null),
                   aiJson($p['validator_json'] ?? null), $verdict, $decision, $reason, $replyText,
                   $decision === 'escalate' ? ($reason !== '' ? $reason : 'Onzeker') : null,
                   $agentId, $models, isset($p['duration_ms']) ? (int)$p['duration_ms'] : null,
-                  $decision === 'escalate' && $escalationHard ? 1 : 0]);
+                  $escalationHard ? 1 : 0, $needsReview ? 1 : 0, $aiError !== '' ? $aiError : null,
+                  $rubricHash, $agentVersion !== '' ? $agentVersion : null]);
     $evaluationId = (int)$db->lastInsertId();
 
     if ($stale) {
@@ -894,7 +974,7 @@ function submitEvaluation(PDO $db, array $p): array {
                 // In reply beslist de docent over het level: advies in de docentenchat
                 insertTeamMessage($db, $teamId, $level, 'suggestion', formatSuggestion(['decision' => 'suggest', 'reason' => $reason, 'reply_text' => ''] + $e), $evaluationId);
             }
-            logAudit($db, null, 'AI_REPLY', "AI-reactie aan het team ($where, $who)" . ($levelUpAdvice ? ', met level-up-advies' : ''));
+            logAudit($db, null, 'AI_REPLY', "AI-reactie aan het team ($where, $who)" . ($levelUpAdvice ? ', met level-up-advies' : '') . ($needsReview ? ', nakijken' : ''));
             break;
         case 'level_up':
             if (!levelUp($db, $teamId, null)) {
@@ -907,7 +987,7 @@ function submitEvaluation(PDO $db, array $p): array {
             }
             // Feedback op het nieuwe level, zodat het team hem ziet
             insertTeamMessage($db, $teamId, $level + 1, 'ai', $replyText, $evaluationId);
-            logAudit($db, null, 'AI_LEVEL_UP', "AI zette het team een level omhoog ($where, $who)");
+            logAudit($db, null, 'AI_LEVEL_UP', "AI zette het team een level omhoog ($where, $who)" . ($needsReview ? ', nakijken' : ''));
             break;
     }
     releaseTeam($db, $teamId, $agentId);
@@ -923,10 +1003,36 @@ function submitEvaluation(PDO $db, array $p): array {
  * escalatieknop). $teacherVerdict: 'agree' | 'disagree' | null. Geeft het aantal gesloten escalaties.
  */
 function resolveEscalations(PDO $db, int $teamId, int $level, ?int $userId, ?string $teacherVerdict = null): int {
-    $stmt = $db->prepare("UPDATE ai_evaluations SET resolved_by = ?, resolved_at = datetime('now'), teacher_verdict = COALESCE(?, teacher_verdict)
+    // "AI had gelijk" wist een eerdere reden bij "ongelijk" (zelfde regel als setTeacherVerdict())
+    $stmt = $db->prepare("UPDATE ai_evaluations SET resolved_by = ?, resolved_at = datetime('now'), teacher_verdict = COALESCE(?, teacher_verdict),
+        teacher_verdict_reason = CASE WHEN ? = 'agree' THEN NULL ELSE teacher_verdict_reason END,
+        teacher_verdict_note = CASE WHEN ? = 'agree' THEN NULL ELSE teacher_verdict_note END
         WHERE team_id = ? AND assignment_number = ? AND decision = 'escalate' AND resolved_at IS NULL");
-    $stmt->execute([$userId, $teacherVerdict, $teamId, $level]);
+    $stmt->execute([$userId, $teacherVerdict, $teacherVerdict, $teacherVerdict, $teamId, $level]);
     return $stmt->rowCount();
+}
+
+/**
+ * Beoordelingen om na te kijken: de AI ging door waar ze normaal een operator had gevraagd ("AI beslist
+ * zelf") en nog niemand heeft er "AI had gelijk/ongelijk" op gezet. Dat oordeel is het nakijken: daarna
+ * telt de beoordeling niet meer mee. Voor de tegel op het dashboard en de kop van ai_log.php.
+ */
+function countNeedsReview(PDO $db, int $gameId): int {
+    $stmt = $db->prepare("SELECT COUNT(*) FROM ai_evaluations WHERE game_id = ? AND needs_review = 1 AND teacher_verdict IS NULL");
+    $stmt->execute([$gameId]);
+    return (int)$stmt->fetchColumn();
+}
+
+/**
+ * AI-fouten die nog niemand zag: de agent of het model ging stuk bij deze beoordeling (ai_error) en de operator
+ * heeft hem nog niet afgehandeld (escalatie open) of nagekeken (teacher_verdict). Met "AI beslist zelf" kreeg het
+ * team alleen ERROR_TEXT; zonder zo'n telling zou de fout stilletjes tussen de Nakijken-regels verdwijnen. Voor de
+ * tegel "AI-fout" op het dashboard (ook via AJAX) en de kop van ai_log.php.
+ */
+function countAiErrors(PDO $db, int $gameId): int {
+    $stmt = $db->prepare("SELECT COUNT(*) FROM ai_evaluations WHERE game_id = ? AND ai_error IS NOT NULL AND teacher_verdict IS NULL AND resolved_at IS NULL");
+    $stmt->execute([$gameId]);
+    return (int)$stmt->fetchColumn();
 }
 
 /**
@@ -953,15 +1059,38 @@ function findEvaluationInGame(PDO $db, int $id, int $gameId): ?array {
     return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
 }
 
+// Wat er mis was bij "AI had ongelijk" (ai_log.php); de AI-leerronde gebruikt het om de richting te kiezen
+const AI_VERDICT_REASONS = [
+    'te_streng' => 'Te streng: het antwoord was goed genoeg',
+    'te_soepel' => 'Te soepel: het antwoord was niet goed genoeg',
+    'verklapt' => 'De reactie gaf te veel weg',
+    'intentie' => 'Vraag als antwoord gezien, of omgekeerd',
+    'anders' => 'Iets anders',
+];
+const AI_VERDICT_NOTE_MAX_LENGTH = 500;
+
 /**
- * Docent markeert een beoordeling als juist ('agree') of onjuist ('disagree') in ai_log.php.
+ * Operator markeert een beoordeling als juist ('agree') of onjuist ('disagree') in ai_log.php. Bij 'disagree' mag
+ * er een reden (een sleutel uit AI_VERDICT_REASONS, of null) en een notitie bij (tekst van de operator, afgekapt op
+ * AI_VERDICT_NOTE_MAX_LENGTH); bij 'agree' worden beide gewist. Een onbekende reden: false, niets opgeslagen.
+ * De notitie komt niet in de audit: het is vrije tekst die kan citeren uit een teambericht.
  */
-function setTeacherVerdict(PDO $db, int $evaluationId, int $gameId, string $verdict, ?int $userId): bool {
+function setTeacherVerdict(PDO $db, int $evaluationId, int $gameId, string $verdict, ?int $userId, ?string $reason = null, ?string $note = null): bool {
     if (!in_array($verdict, ['agree', 'disagree'], true) || !findEvaluationInGame($db, $evaluationId, $gameId)) {
         return false;
     }
-    $db->prepare("UPDATE ai_evaluations SET teacher_verdict = ? WHERE id = ? AND game_id = ?")->execute([$verdict, $evaluationId, $gameId]);
-    logAudit($db, $userId, 'AI_TEACHER_VERDICT', "AI-beoordeling #$evaluationId gemarkeerd als " . ($verdict === 'agree' ? 'juist' : 'onjuist'));
+    $reason = $reason === null || trim($reason) === '' ? null : trim($reason);
+    if ($reason !== null && !isset(AI_VERDICT_REASONS[$reason])) {
+        return false;
+    }
+    $note = $note === null || trim($note) === '' ? null : textCut(trim($note), AI_VERDICT_NOTE_MAX_LENGTH);
+    if ($verdict === 'agree') {
+        $reason = $note = null;
+    }
+    $db->prepare("UPDATE ai_evaluations SET teacher_verdict = ?, teacher_verdict_reason = ?, teacher_verdict_note = ? WHERE id = ? AND game_id = ?")
+       ->execute([$verdict, $reason, $note, $evaluationId, $gameId]);
+    logAudit($db, $userId, 'AI_TEACHER_VERDICT', "AI-beoordeling #$evaluationId gemarkeerd als " . ($verdict === 'agree' ? 'juist' : 'onjuist')
+        . ($reason !== null ? " (reden: $reason)" : '') . ($note !== null ? ', met notitie' : ''));
     return true;
 }
 
@@ -1137,6 +1266,7 @@ function submitDesign(PDO $db, array $p): array {
         }
         $json = json_encode(normalizeRubric($p['rubric']), JSON_UNESCAPED_UNICODE);
         $db->prepare("UPDATE assignments SET ai_rubric = ?, ai_rubric_status = 'draft', ai_design_status = 'idle'$release WHERE id = ?")->execute([$json, $assignmentId]);
+        recordRubricVersion($db, (int)$a['game_id'], $assignmentId, $p['rubric'], 'assistent', null, null);
         logAudit($db, null, 'ASSIGNMENT_AI_RUBRIC', "Rubric-voorstel van de opdracht-assistent bij $where");
         return ['status' => 200, 'result' => 'rubric'];
     }
@@ -1167,17 +1297,113 @@ function aiAgentStatus(PDO $db): array {
 }
 
 // ---------------------------------------------------------------------------
-// AI-replay: de huidige AI beoordeelt de chats van gekozen teams opnieuw
+// Taken van de AI-agent in worker_jobs: AI-replay en AI-leerronde
 // ---------------------------------------------------------------------------
 //
-// Een taak in worker_jobs (type ai_replay), maar uitgevoerd door de AI-agent (alleen die bereikt de
-// modellen); de worker slaat dit type over. De agent claimt de taak via api.php, krijgt de chats, meldt
-// voortgang en levert een HTML-rapport in, dat net als een export bij Taken te downloaden is.
+// Een taak in worker_jobs, maar uitgevoerd door de AI-agent (alleen die bereikt de modellen); de worker slaat
+// deze typen over (AGENT_JOB_TYPES). De agent claimt de taak via api.php, krijgt de gegevens, meldt voortgang en
+// levert een HTML-rapport in, dat net als een export bij Taken te downloaden is. Claimen, voortgang en afronden
+// zijn voor beide typen dezelfde functies (claimAgentJob(), updateAgentJobProgress(), finishAgentJob()).
 
+// Per type: naam in meldingen en audit, begin van de bestandsnaam van het rapport, "deze …" in foutmeldingen
+const AGENT_JOBS = [
+    'ai_replay' => ['label' => 'AI-replay', 'file' => 'ai-replay', 'noun' => 'deze replay'],
+    'ai_learn' => ['label' => 'AI-leerronde', 'file' => 'ai-leerronde', 'noun' => 'deze leerronde'],
+];
 const AI_REPLAY_MAX_TEAMS = 10;
 const AI_REPLAY_MAX_BYTES = 20 * 1024 * 1024;
 // Zonder voortgangsmelding van de agent zo lang: de agent stopte, de taak is mislukt
 const AI_REPLAY_ORPHAN_MINUTES = 10;
+
+function agentJobInfo(string $type): array {
+    if (!isset(AGENT_JOBS[$type])) {
+        throw new InvalidArgumentException("Geen taak van de AI-agent: $type");
+    }
+    return AGENT_JOBS[$type];
+}
+
+/**
+ * Claimt de oudste taak van dit type in de wachtrij voor deze agent en geeft de rij, of null. Een taak van dit type
+ * zonder voortgang van de laatste AI_REPLAY_ORPHAN_MINUTES minuten (de agent stopte) mislukt eerst.
+ */
+function claimAgentJob(PDO $db, string $type, string $agentId): ?array {
+    $info = agentJobInfo($type);
+    $stmt = $db->prepare("UPDATE worker_jobs SET status = 'failed', message = ?,
+        finished_at = datetime('now') WHERE type = ? AND status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < datetime('now', ?))");
+    $stmt->execute(["Onderbroken: de AI-agent stopte tijdens {$info['noun']}", $type, '-' . AI_REPLAY_ORPHAN_MINUTES . ' minutes']);
+    $stmt = $db->prepare("UPDATE worker_jobs SET status = 'running', worker_id = ?, progress = 0, message = 'De AI-agent is begonnen',
+        started_at = datetime('now'), heartbeat_at = datetime('now')
+        WHERE id = (SELECT id FROM worker_jobs WHERE type = ? AND status = 'queued' ORDER BY id LIMIT 1) AND status = 'queued'");
+    $stmt->execute([$agentId, $type]);
+    if ($stmt->rowCount() !== 1) {
+        return null;
+    }
+    $stmt = $db->prepare("SELECT * FROM worker_jobs WHERE type = ? AND status = 'running' AND worker_id = ? ORDER BY started_at DESC, id DESC LIMIT 1");
+    $stmt->execute([$type, $agentId]);
+    return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+
+/**
+ * Voortgang van de agent (ook zijn heartbeat voor deze taak). False als de taak niet (meer) van hem is.
+ */
+function updateAgentJobProgress(PDO $db, string $type, int $jobId, string $agentId, int $progress, string $message): bool {
+    agentJobInfo($type);
+    $stmt = $db->prepare("UPDATE worker_jobs SET progress = ?, message = ?, heartbeat_at = datetime('now')
+        WHERE id = ? AND type = ? AND status = 'running' AND worker_id = ?");
+    $stmt->execute([max(0, min(99, $progress)), textCut($message, 500), $jobId, $type, $agentId]);
+    return $stmt->rowCount() === 1;
+}
+
+/**
+ * De lopende taak van dit type en deze agent (met de naam van het spel), of null.
+ */
+function runningAgentJob(PDO $db, string $type, int $jobId, string $agentId): ?array {
+    $stmt = $db->prepare("SELECT w.*, g.name AS game_name FROM worker_jobs w LEFT JOIN games g ON g.id = w.game_id
+        WHERE w.id = ? AND w.type = ? AND w.status = 'running' AND w.worker_id = ?");
+    $stmt->execute([$jobId, $type, $agentId]);
+    return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+
+/**
+ * Rondt een taak van de agent af: met $html het rapport in storage/jobs/<id>/ (downloadbaar zoals een export), met
+ * $error mislukt. $onDone(array $job): string wordt vlak voor het opslaan van het rapport aangeroepen (de leerronde
+ * bewaart daar haar voorstellen en vragen) en geeft de taakmelding. Geeft ['status' => HTTP-code, ...].
+ */
+function finishAgentJob(PDO $db, string $type, int $jobId, string $agentId, ?string $html, ?string $error, ?callable $onDone = null): array {
+    $info = agentJobInfo($type);
+    $job = runningAgentJob($db, $type, $jobId, $agentId);
+    if (!$job) {
+        return ['status' => 409, 'error' => ucfirst($info['noun']) . ' is niet (meer) van deze agent'];
+    }
+    if ($error !== null || $html === null || $html === '') {
+        $message = 'Mislukt: ' . textCut($error ?? 'geen rapport ontvangen', 400);
+        $db->prepare("UPDATE worker_jobs SET status = 'failed', message = ?, finished_at = datetime('now') WHERE id = ?")->execute([$message, $jobId]);
+        logAudit($db, null, 'JOB_FAILED', "{$info['label']} mislukt (taak #$jobId)");
+        return ['status' => 200, 'job_status' => 'failed'];
+    }
+    if (strlen($html) > AI_REPLAY_MAX_BYTES) {
+        return ['status' => 413, 'error' => 'Rapport te groot'];
+    }
+    $slug = trim(preg_replace('/[^a-z0-9]+/', '-', strtolower((string)$job['game_name'])), '-') ?: 'spel';
+    $name = $info['file'] . '-' . substr($slug, 0, 60) . '-' . gmdate('Ymd-Hi') . '.html';
+    $dir = storageDir() . '/jobs/' . $jobId;
+    if (!is_dir($dir) && !mkdir($dir, 0775, true)) {
+        return ['status' => 500, 'error' => 'Opslag niet beschikbaar'];
+    }
+    $message = $onDone ? $onDone($job) : 'Rapport klaar';
+    if (file_put_contents("$dir/$name", $html) === false) {
+        return ['status' => 500, 'error' => 'Rapport kon niet worden opgeslagen'];
+    }
+    $db->prepare("UPDATE worker_jobs SET status = 'done', progress = 100, message = ?, result_file = ?, result_name = ?, result_size = ?,
+                  finished_at = datetime('now'), heartbeat_at = datetime('now'), expires_at = datetime('now', ?) WHERE id = ?")
+       ->execute([textCut($message, 500), "jobs/$jobId/$name", $name, strlen($html), '+' . resultTtlDays() . ' days', $jobId]);
+    logAudit($db, null, 'JOB_DONE', "{$info['label']} klaar (taak #$jobId)");
+    return ['status' => 200, 'job_status' => 'done'];
+}
+
+// ---------------------------------------------------------------------------
+// AI-replay: de huidige AI beoordeelt de chats van gekozen teams opnieuw
+// ---------------------------------------------------------------------------
 
 /**
  * Zet een replay in de wachtrij voor teams van dit spel (andere id's vallen weg). Geeft het taak-id of een
@@ -1201,42 +1427,33 @@ function enqueueAiReplay(PDO $db, array $game, array $teamIds, bool $newRubric, 
         $userId, "AI-replay van " . count($teams) . " team(s) in spel '{$game['name']}'" . ($newRubric ? ', met nieuwe rubric' : ''));
 }
 
-/**
- * Claimt de oudste replay in de wachtrij voor deze agent en geeft alles wat hij nodig heeft, of null.
- * Een replay zonder voortgang van de laatste AI_REPLAY_ORPHAN_MINUTES minuten (de agent stopte) mislukt eerst.
- */
 function claimAiReplay(PDO $db, string $agentId): ?array {
-    $stmt = $db->prepare("UPDATE worker_jobs SET status = 'failed', message = 'Onderbroken: de AI-agent stopte tijdens deze replay',
-        finished_at = datetime('now') WHERE type = 'ai_replay' AND status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < datetime('now', ?))");
-    $stmt->execute(['-' . AI_REPLAY_ORPHAN_MINUTES . ' minutes']);
-    $stmt = $db->prepare("UPDATE worker_jobs SET status = 'running', worker_id = ?, progress = 0, message = 'De AI-agent is begonnen',
-        started_at = datetime('now'), heartbeat_at = datetime('now')
-        WHERE id = (SELECT id FROM worker_jobs WHERE type = 'ai_replay' AND status = 'queued' ORDER BY id LIMIT 1) AND status = 'queued'");
-    $stmt->execute([$agentId]);
-    if ($stmt->rowCount() !== 1) {
-        return null;
-    }
-    $stmt = $db->prepare("SELECT * FROM worker_jobs WHERE type = 'ai_replay' AND status = 'running' AND worker_id = ? ORDER BY started_at DESC, id DESC LIMIT 1");
-    $stmt->execute([$agentId]);
-    $job = $stmt->fetch(PDO::FETCH_ASSOC);
+    $job = claimAgentJob($db, 'ai_replay', $agentId);
     return $job ? aiReplayData($db, $job) : null;
 }
 
+function updateAiReplayProgress(PDO $db, int $jobId, string $agentId, int $progress, string $message): bool {
+    return updateAgentJobProgress($db, 'ai_replay', $jobId, $agentId, $progress, $message);
+}
+
+function finishAiReplay(PDO $db, int $jobId, string $agentId, ?string $html, ?string $error): array {
+    return finishAgentJob($db, 'ai_replay', $jobId, $agentId, $html, $error);
+}
+
 /**
- * De gegevens voor een replay: opdrachten met rubric en verduidelijkingen, en per gekozen team de berichten
- * (zonder suggesties), de oude AI-beoordelingen, de level-ups (wie zette door, welk bericht) en de keren dat
- * een operator het team terugzette. Teamnamen zijn voor het rapport; ze gaan nooit naar een model.
+ * Opdrachten van een spel voor een taak van de agent ($numbers: alleen deze nummers; null = alle), met rubric en
+ * verduidelijkingen. De verduidelijkingen zijn alleen die van de opdracht-assistent (kind 'design'): precies wat
+ * de beoordelaar in het spel ook krijgt. Met $learn ook wat de AI-leerronde nodig heeft (hash, dialoog met kind).
  */
-function aiReplayData(PDO $db, array $job): array {
-    $params = jobParams($job);
-    $gameId = (int)$job['game_id'];
-    $stmt = $db->prepare("SELECT * FROM games WHERE id = ?");
-    $stmt->execute([$gameId]);
-    $game = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+function aiJobAssignments(PDO $db, int $gameId, ?array $numbers = null, bool $learn = false): array {
     $stmt = $db->prepare("SELECT * FROM assignments WHERE game_id = ? ORDER BY assignment_number");
     $stmt->execute([$gameId]);
-    $assignments = array_map(function ($a) use ($db) {
-        return [
+    $out = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $a) {
+        if ($numbers !== null && !in_array((int)$a['assignment_number'], $numbers, true)) {
+            continue;
+        }
+        $row = [
             'number' => (int)$a['assignment_number'],
             'title' => (string)$a['title'],
             'description' => (string)$a['description'],
@@ -1250,49 +1467,95 @@ function aiReplayData(PDO $db, array $job): array {
                 return ['role' => $d['role'], 'message' => $d['message']];
             }, assignmentDialog($db, (int)$a['id'])),
         ];
-    }, $stmt->fetchAll(PDO::FETCH_ASSOC));
+        if ($learn) {
+            $row['rubric_hash'] = rubricHash($row['rubric']);
+            $row['dialog'] = assignmentDialogAll($db, (int)$a['id']);
+            $row['learn_round'] = aiLearnRound($db, (int)$a['id']);
+            $row['max_rounds'] = AI_LEARN_MAX_ROUNDS;
+        }
+        $out[] = $row;
+    }
+    return $out;
+}
 
+/**
+ * Wat een taak van de agent van één team nodig heeft: de berichten (zonder suggesties), de oude AI-beoordelingen,
+ * de level-ups (wie zette door, welk bericht) en de keren dat een operator het team terugzette. $levels: alleen deze
+ * levels (null = alle). Met $learn ook de velden voor de leerronde bij elke beoordeling. Teamnamen zijn voor het
+ * rapport; ze gaan nooit naar een model.
+ */
+function aiJobTeam(PDO $db, int $gameId, array $team, ?array $levels = null, bool $learn = false): array {
+    $id = (int)$team['id'];
+    $inLevel = function (int $level) use ($levels) {
+        return $levels === null || in_array($level, $levels, true);
+    };
+    $stmt = $db->prepare("SELECT id, assignment_number, sender, message, created_at FROM team_messages
+        WHERE team_id = ? AND sender IN ('team', 'teacher', 'ai') ORDER BY created_at ASC, id ASC");
+    $stmt->execute([$id]);
+    $messages = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $m) {
+        if ($inLevel((int)$m['assignment_number'])) {
+            $messages[] = ['id' => (int)$m['id'], 'level' => (int)$m['assignment_number'], 'sender' => $m['sender'], 'time' => $m['created_at'], 'text' => $m['message']];
+        }
+    }
+    $stmt = $db->prepare("SELECT * FROM ai_evaluations WHERE team_id = ? ORDER BY id");
+    $stmt->execute([$id]);
+    $evaluations = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $e) {
+        if (!$inLevel((int)$e['assignment_number'])) {
+            continue;
+        }
+        $row = ['message_id' => (int)$e['message_id'], 'level' => (int)$e['assignment_number'], 'intent' => $e['intent'], 'verdict' => $e['verdict'],
+                'decision' => $e['decision'], 'reason' => (string)$e['reason'], 'reply_text' => (string)$e['reply_text'],
+                'teacher_verdict' => $e['teacher_verdict'], 'time' => $e['created_at']];
+        if ($learn) {
+            $row += ['id' => (int)$e['id'], 'teacher_verdict_reason' => $e['teacher_verdict_reason'], 'teacher_verdict_note' => $e['teacher_verdict_note'],
+                     'rubric_hash' => $e['rubric_hash'], 'agent_version' => $e['agent_version'], 'escalation_hard' => (int)$e['escalation_hard'] === 1,
+                     'ai_error' => $e['ai_error'], 'models' => (string)$e['models']];
+        }
+        $evaluations[] = $row;
+    }
+    $stmt = $db->prepare("SELECT assignment_number, accepted_message_id, leveled_by, leveled_by_name, level_started_at, created_at
+        FROM completed_assignments WHERE game_id = ? AND team_id = ? ORDER BY id");
+    $stmt->execute([$gameId, $id]);
+    $completed = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $c) {
+        if (!$inLevel((int)$c['assignment_number'])) {
+            continue;
+        }
+        // Wie zette door: operator, AI, of onbekend (rijen van vóór leveled_by)
+        $by = $c['leveled_by'] !== null || $c['leveled_by_name'] !== null ? 'operator' : ($c['level_started_at'] !== null ? 'ai' : null);
+        $completed[] = ['level' => (int)$c['assignment_number'], 'accepted_message_id' => $c['accepted_message_id'] === null ? null : (int)$c['accepted_message_id'],
+                        'leveled_by' => $by, 'time' => $c['created_at']];
+    }
+    // levelDown() schrijft "Team '…' (ID n) terug naar level k"
+    $stmt = $db->prepare("SELECT description, created_at FROM audit_logs WHERE event_type = 'TEAM_LEVEL_DOWN' AND description LIKE ? ORDER BY id");
+    $stmt->execute(["%(ID $id) terug naar level %"]);
+    $levelDowns = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        if (preg_match('/\(ID ' . $id . '\) terug naar level (\d+)$/', (string)$row['description'], $m) && $inLevel((int)$m[1])) {
+            $levelDowns[] = ['to_level' => (int)$m[1], 'time' => $row['created_at']];
+        }
+    }
+    return ['team_id' => $id, 'team_name' => $team['team_name'], 'current_level' => (int)$team['current_level'],
+            'messages' => $messages, 'evaluations' => $evaluations, 'completed' => $completed, 'level_downs' => $levelDowns];
+}
+
+/**
+ * De gegevens voor een replay: alle opdrachten met rubric en verduidelijkingen, en de gekozen teams (aiJobTeam()).
+ */
+function aiReplayData(PDO $db, array $job): array {
+    $params = jobParams($job);
+    $gameId = (int)$job['game_id'];
+    $stmt = $db->prepare("SELECT * FROM games WHERE id = ?");
+    $stmt->execute([$gameId]);
+    $game = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
     $teams = [];
     foreach ((array)($params['team_ids'] ?? []) as $teamId) {
         $team = findTeamInGame($db, (int)$teamId, $gameId);
-        if (!$team) {
-            continue; // intussen verwijderd
+        if ($team) { // intussen verwijderd: overslaan
+            $teams[] = aiJobTeam($db, $gameId, $team);
         }
-        $id = (int)$team['id'];
-        $stmt = $db->prepare("SELECT id, assignment_number, sender, message, created_at FROM team_messages
-            WHERE team_id = ? AND sender IN ('team', 'teacher', 'ai') ORDER BY created_at ASC, id ASC");
-        $stmt->execute([$id]);
-        $messages = array_map(function ($m) {
-            return ['id' => (int)$m['id'], 'level' => (int)$m['assignment_number'], 'sender' => $m['sender'], 'time' => $m['created_at'], 'text' => $m['message']];
-        }, $stmt->fetchAll(PDO::FETCH_ASSOC));
-        $stmt = $db->prepare("SELECT message_id, assignment_number, intent, verdict, decision, reason, reply_text, teacher_verdict, created_at
-            FROM ai_evaluations WHERE team_id = ? ORDER BY id");
-        $stmt->execute([$id]);
-        $evaluations = array_map(function ($e) {
-            return ['message_id' => (int)$e['message_id'], 'level' => (int)$e['assignment_number'], 'intent' => $e['intent'], 'verdict' => $e['verdict'],
-                    'decision' => $e['decision'], 'reason' => (string)$e['reason'], 'reply_text' => (string)$e['reply_text'],
-                    'teacher_verdict' => $e['teacher_verdict'], 'time' => $e['created_at']];
-        }, $stmt->fetchAll(PDO::FETCH_ASSOC));
-        $stmt = $db->prepare("SELECT assignment_number, accepted_message_id, leveled_by, leveled_by_name, level_started_at, created_at
-            FROM completed_assignments WHERE game_id = ? AND team_id = ? ORDER BY id");
-        $stmt->execute([$gameId, $id]);
-        $completed = array_map(function ($c) {
-            // Wie zette door: operator, AI, of onbekend (rijen van vóór leveled_by)
-            $by = $c['leveled_by'] !== null || $c['leveled_by_name'] !== null ? 'operator' : ($c['level_started_at'] !== null ? 'ai' : null);
-            return ['level' => (int)$c['assignment_number'], 'accepted_message_id' => $c['accepted_message_id'] === null ? null : (int)$c['accepted_message_id'],
-                    'leveled_by' => $by, 'time' => $c['created_at']];
-        }, $stmt->fetchAll(PDO::FETCH_ASSOC));
-        // levelDown() schrijft "Team '…' (ID n) terug naar level k"
-        $stmt = $db->prepare("SELECT description, created_at FROM audit_logs WHERE event_type = 'TEAM_LEVEL_DOWN' AND description LIKE ? ORDER BY id");
-        $stmt->execute(["%(ID $id) terug naar level %"]);
-        $levelDowns = [];
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            if (preg_match('/\(ID ' . $id . '\) terug naar level (\d+)$/', (string)$row['description'], $m)) {
-                $levelDowns[] = ['to_level' => (int)$m[1], 'time' => $row['created_at']];
-            }
-        }
-        $teams[] = ['team_id' => $id, 'team_name' => $team['team_name'], 'current_level' => (int)$team['current_level'],
-                    'messages' => $messages, 'evaluations' => $evaluations, 'completed' => $completed, 'level_downs' => $levelDowns];
     }
     return [
         'job_id' => (int)$job['id'],
@@ -1300,54 +1563,537 @@ function aiReplayData(PDO $db, array $job): array {
                    'ai_max_questions' => (int)($game['ai_max_questions'] ?? 5)],
         'new_rubric' => !empty($params['new_rubric']),
         'created_at' => $job['created_at'],
+        'assignments' => aiJobAssignments($db, $gameId),
+        'teams' => $teams,
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// AI-leerronde: voorstellen voor de rubrics op grond van de oordelen van operators
+// ---------------------------------------------------------------------------
+//
+// Ontwerp: agentic-service/README.md, "AI-leerronde". De agent zoekt per opdracht de beurten waar de AI van toen
+// het oneens was met de operator, laat een leer-agent wijzigingen in de rubric voorstellen (of een eerste rubric),
+// meet het voorstel naast de huidige rubric en levert een rapport plus de voorstellen in. Een voorstel staat
+// los van de rubric in gebruik (assignments.ai_rubric_proposal) tot een operator het overneemt.
+
+// Zoveel beurten met een label meet de agent hooguit per taak (alle afwijkingen gaan altijd mee)
+const AI_LEARN_MAX_TURNS = 200;
+// Zoveel wijzigingen hooguit per opdracht, zodat een voorstel na te kijken blijft
+const AI_LEARN_MAX_CHANGES = 8;
+// Vragen van de leer-agent: hooguit zoveel per opdracht per ronde, en zoveel rondes (de laatste zonder vragen)
+const AI_LEARN_MAX_QUESTIONS = 3;
+const AI_LEARN_MAX_ROUNDS = 2;
+
+/**
+ * Zet een leerronde in de wachtrij voor dit spel. $numbers: de opdrachtnummers (leeg = alle); nummers die niet in
+ * het spel bestaan vallen weg. Weigert als er voor dit spel al een leerronde in de wachtrij staat of loopt (twee
+ * tegelijk zouden elkaars voorstellen vervangen). Geeft het taak-id of een foutmelding (string).
+ */
+function enqueueAiLearn(PDO $db, array $game, array $numbers, int $userId, string $note = '', ?int $round = null) {
+    $gameId = (int)$game['id'];
+    $stmt = $db->prepare("SELECT assignment_number FROM assignments WHERE game_id = ? ORDER BY assignment_number");
+    $stmt->execute([$gameId]);
+    $existing = array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+    if (!$existing) {
+        return 'Dit spel heeft nog geen opdrachten.';
+    }
+    $chosen = array_values(array_intersect($existing, array_unique(array_map('intval', $numbers))));
+    if ($numbers && !$chosen) {
+        return 'Kies minstens één opdracht van dit spel.';
+    }
+    $stmt = $db->prepare("SELECT COUNT(*) FROM worker_jobs WHERE type = 'ai_learn' AND game_id = ? AND status IN ('queued', 'running')");
+    $stmt->execute([$gameId]);
+    if ($stmt->fetchColumn() > 0) {
+        return 'Er staat al een AI-leerronde voor dit spel in de wachtrij of ze loopt nog. Wacht tot die klaar is (zie Taken).';
+    }
+    $what = $chosen ? (count($chosen) === 1 ? "opdracht {$chosen[0]}" : 'opdrachten ' . implode(', ', $chosen)) : 'alle opdrachten';
+    // $round: een vervolgronde na antwoorden van de operator is altijd de laatste ronde (geen nieuwe vragen), ook als
+    // er intussen een rubric is overgenomen (waarna aiLearnRound() weer bij 1 begint)
+    $params = ['game_id' => $gameId, 'assignments' => $chosen] + ($round !== null ? ['round' => $round] : []);
+    return enqueueJob($db, 'ai_learn', $gameId, $params,
+        $userId, "AI-leerronde voor $what van spel '{$game['name']}'" . ($note !== '' ? " ($note)" : ''));
+}
+
+/**
+ * De gegevens voor een leerronde: de gekozen opdrachten (aiJobAssignments() met de velden voor de leerronde) en
+ * van alle teams van het spel alleen de berichten, beoordelingen, level-ups en terugzettingen van die levels.
+ * Teams zonder berichten op die levels vallen weg. Bij elke beoordeling ook de reden en notitie van de operator,
+ * de rubric-hash, de promptversie, escalation_hard en een eventuele AI-fout.
+ */
+function aiLearnData(PDO $db, array $job): array {
+    $params = jobParams($job);
+    $gameId = (int)$job['game_id'];
+    $stmt = $db->prepare("SELECT * FROM games WHERE id = ?");
+    $stmt->execute([$gameId]);
+    $game = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+    $numbers = array_map('intval', (array)($params['assignments'] ?? []));
+    $assignments = aiJobAssignments($db, $gameId, $numbers ?: null, true);
+    foreach ($assignments as &$a) {
+        $a['learn_round'] = max($a['learn_round'], (int)($params['round'] ?? 1));
+    }
+    unset($a);
+    $levels = array_column($assignments, 'number');
+    $stmt = $db->prepare("SELECT * FROM teams WHERE game_id = ? ORDER BY id");
+    $stmt->execute([$gameId]);
+    $teams = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $team) {
+        $data = aiJobTeam($db, $gameId, $team, $levels, true);
+        if ($data['messages']) {
+            $teams[] = $data;
+        }
+    }
+    return [
+        'job_id' => (int)$job['id'],
+        'game' => ['name' => (string)($game['name'] ?? ''), 'ai_max_attempts' => (int)($game['ai_max_attempts'] ?? 5),
+                   'ai_max_questions' => (int)($game['ai_max_questions'] ?? 5),
+                   'grade_without_rubric' => (int)($game['ai_grade_without_rubric'] ?? 0) === 1],
+        'created_at' => $job['created_at'],
+        'limits' => ['max_turns' => AI_LEARN_MAX_TURNS, 'max_changes' => AI_LEARN_MAX_CHANGES,
+                     'max_questions' => AI_LEARN_MAX_QUESTIONS, 'max_rounds' => AI_LEARN_MAX_ROUNDS],
         'assignments' => $assignments,
         'teams' => $teams,
     ];
 }
 
-/**
- * Voortgang van de agent (ook zijn heartbeat voor deze taak). False als de taak niet (meer) van hem is.
- */
-function updateAiReplayProgress(PDO $db, int $jobId, string $agentId, int $progress, string $message): bool {
-    $stmt = $db->prepare("UPDATE worker_jobs SET progress = ?, message = ?, heartbeat_at = datetime('now')
-        WHERE id = ? AND type = 'ai_replay' AND status = 'running' AND worker_id = ?");
-    $stmt->execute([max(0, min(99, $progress)), textCut($message, 500), $jobId, $agentId]);
-    return $stmt->rowCount() === 1;
+function claimAiLearn(PDO $db, string $agentId): ?array {
+    $job = claimAgentJob($db, 'ai_learn', $agentId);
+    return $job ? aiLearnData($db, $job) : null;
+}
+
+function updateAiLearnProgress(PDO $db, int $jobId, string $agentId, int $progress, string $message): bool {
+    return updateAgentJobProgress($db, 'ai_learn', $jobId, $agentId, $progress, $message);
 }
 
 /**
- * Rondt een replay af: met $html het rapport in storage/jobs/<id>/ (downloadbaar zoals een export), met
- * $error mislukt. Geeft ['status' => HTTP-code, ...].
+ * Alle dialoogregels van een opdracht met hun soort: 'design' (opdracht-assistent, platte tekst) en 'learn' (vragen
+ * van de leerronde en de antwoorden erop; de tekst is JSON, zie learnDialogEntry()). Voor de leerronde en de pagina.
  */
-function finishAiReplay(PDO $db, int $jobId, string $agentId, ?string $html, ?string $error): array {
-    $stmt = $db->prepare("SELECT w.*, g.name AS game_name FROM worker_jobs w LEFT JOIN games g ON g.id = w.game_id
-        WHERE w.id = ? AND w.type = 'ai_replay' AND w.status = 'running' AND w.worker_id = ?");
-    $stmt->execute([$jobId, $agentId]);
-    $job = $stmt->fetch(PDO::FETCH_ASSOC);
-    if (!$job) {
-        return ['status' => 409, 'error' => 'Deze replay is niet (meer) van deze agent'];
+function assignmentDialogAll(PDO $db, int $assignmentId): array {
+    $stmt = $db->prepare("SELECT id, role, message, created_at, COALESCE(kind, 'design') AS kind, job_id FROM assignment_ai_dialog
+        WHERE assignment_id = ? ORDER BY id ASC");
+    $stmt->execute([$assignmentId]);
+    return array_map('learnDialogEntry', $stmt->fetchAll(PDO::FETCH_ASSOC));
+}
+
+/**
+ * Eén dialoogregel als array. Een regel van de leerronde (kind 'learn') bewaart zijn inhoud als JSON:
+ *   vraag (role ai):         {"tekst": "…", "bij_beurten": [berichtnummers]}
+ *   antwoord (role teacher): {"vraag": <id van de vraag>, "antwoord": "…"} of {"vraag": id, "label": "goed"|"niet_goed"}
+ *   overgeslagen:            {"vraag": id, "overgeslagen": true} (door de operator, of "vervallen": true door een nieuwere ronde)
+ */
+function learnDialogEntry(array $d): array {
+    $entry = ['id' => (int)$d['id'], 'kind' => $d['kind'] ?? 'design', 'role' => $d['role'], 'job_id' => isset($d['job_id']) ? ((int)$d['job_id'] ?: null) : null,
+              'created_at' => $d['created_at']];
+    if ($entry['kind'] !== 'learn') {
+        return $entry + ['message' => $d['message']];
     }
-    if ($error !== null || $html === null || $html === '') {
-        $message = 'Mislukt: ' . textCut($error ?? 'geen rapport ontvangen', 400);
-        $db->prepare("UPDATE worker_jobs SET status = 'failed', message = ?, finished_at = datetime('now') WHERE id = ?")->execute([$message, $jobId]);
-        logAudit($db, null, 'JOB_FAILED', "AI-replay mislukt (taak #$jobId)");
-        return ['status' => 200, 'job_status' => 'failed'];
+    $data = json_decode((string)$d['message'], true);
+    $data = is_array($data) ? $data : [];
+    if ($d['role'] === 'ai') {
+        return $entry + ['tekst' => (string)($data['tekst'] ?? ''), 'bij_beurten' => array_values(array_map('intval', (array)($data['bij_beurten'] ?? [])))];
     }
-    if (strlen($html) > AI_REPLAY_MAX_BYTES) {
-        return ['status' => 413, 'error' => 'Rapport te groot'];
+    return $entry + ['vraag' => (int)($data['vraag'] ?? 0), 'antwoord' => (string)($data['antwoord'] ?? ''), 'label' => $data['label'] ?? null,
+                     'overgeslagen' => !empty($data['overgeslagen']), 'vervallen' => !empty($data['vervallen'])];
+}
+
+/**
+ * De vragen van de leerronde bij een opdracht, elk met het antwoord erop (of null zolang hij open staat).
+ */
+function learnQuestions(PDO $db, int $assignmentId): array {
+    $all = array_filter(assignmentDialogAll($db, $assignmentId), function ($d) { return $d['kind'] === 'learn'; });
+    $answers = [];
+    foreach ($all as $d) {
+        if ($d['role'] === 'teacher') {
+            $answers[$d['vraag']] = $d;
+        }
     }
-    $slug = trim(preg_replace('/[^a-z0-9]+/', '-', strtolower((string)$job['game_name'])), '-') ?: 'spel';
-    $name = 'ai-replay-' . substr($slug, 0, 60) . '-' . gmdate('Ymd-Hi') . '.html';
-    $dir = storageDir() . '/jobs/' . $jobId;
-    if (!is_dir($dir) && !mkdir($dir, 0775, true)) {
-        return ['status' => 500, 'error' => 'Opslag niet beschikbaar'];
+    $out = [];
+    foreach ($all as $d) {
+        if ($d['role'] === 'ai') {
+            $out[] = $d + ['answer' => $answers[$d['id']] ?? null];
+        }
     }
-    if (file_put_contents("$dir/$name", $html) === false) {
-        return ['status' => 500, 'error' => 'Rapport kon niet worden opgeslagen'];
+    return $out;
+}
+
+/**
+ * In welke ronde zit de leerronde voor deze opdracht? 1 + het aantal eerdere vraagrondes (leerrondes die vragen
+ * stelden) sinds de laatste opgeslagen rubric: een nieuwe rubric begint weer bij ronde 1. In ronde
+ * AI_LEARN_MAX_ROUNDS mag de leer-agent geen vragen meer stellen.
+ */
+function aiLearnRound(PDO $db, int $assignmentId): int {
+    $stmt = $db->prepare("SELECT COUNT(DISTINCT d.job_id) FROM assignment_ai_dialog d WHERE d.assignment_id = ? AND d.kind = 'learn' AND d.role = 'ai'
+        AND d.created_at >= COALESCE((SELECT MAX(v.created_at) FROM ai_rubric_versions v WHERE v.assignment_id = d.assignment_id), '')");
+    $stmt->execute([$assignmentId]);
+    return 1 + (int)$stmt->fetchColumn();
+}
+
+/**
+ * Servercontrole op een voorstel van de leerronde, los van wat de agent al controleerde: de rubric moet geldig zijn
+ * (validateRubric()), en ten opzichte van de huidige rubric mogen alleen de lijsten (ook_goed, veelgemaakte_fouten,
+ * verduidelijkingen_vraag) en de omschrijvingen per aspect anders zijn. De kern, de niveauregel, de aspecten zelf
+ * (aantal, namen, volgorde) en wat verplicht is blijven gelijk: de tussenstand van teams hangt aan de aspectnamen,
+ * en "verplicht" bepaalt direct wie doorgaat. Zonder huidige rubric (een eerste rubric) alleen de geldigheid.
+ * Geeft een foutmelding of null.
+ */
+function validateRubricProposal(?array $current, array $proposal): ?string {
+    if ($error = validateRubric($proposal)) {
+        return $error;
     }
-    $db->prepare("UPDATE worker_jobs SET status = 'done', progress = 100, message = 'Rapport klaar', result_file = ?, result_name = ?, result_size = ?,
-                  finished_at = datetime('now'), heartbeat_at = datetime('now'), expires_at = datetime('now', ?) WHERE id = ?")
-       ->execute(["jobs/$jobId/$name", $name, strlen($html), '+' . resultTtlDays() . ' days', $jobId]);
-    logAudit($db, null, 'JOB_DONE', "AI-replay klaar (taak #$jobId)");
-    return ['status' => 200, 'job_status' => 'done'];
+    if ($current === null) {
+        return null;
+    }
+    $old = normalizeRubric($current);
+    $new = normalizeRubric($proposal);
+    if ($old['kern'] !== $new['kern']) {
+        return 'Het voorstel verandert de kern; dat mag alleen een operator.';
+    }
+    if ($old['niveau_regel'] !== $new['niveau_regel']) {
+        return 'Het voorstel verandert de niveauregel; dat mag alleen een operator.';
+    }
+    if (count($old['aspecten']) !== count($new['aspecten'])) {
+        return 'Het voorstel voegt aspecten toe of haalt ze weg; dat mag alleen een operator.';
+    }
+    foreach ($old['aspecten'] as $i => $a) {
+        $b = $new['aspecten'][$i];
+        if ($a['naam'] !== $b['naam']) {
+            return "Het voorstel hernoemt of verplaatst aspect '{$a['naam']}'; dat mag alleen een operator.";
+        }
+        if ($a['verplicht'] !== $b['verplicht']) {
+            return "Het voorstel verandert of aspect '{$a['naam']}' verplicht is; dat mag alleen een operator.";
+        }
+    }
+    return null;
+}
+
+/**
+ * Een ronde van een leerronde afronden: rapport plus voorstellen en vragen. $p: proposals
+ * ([{assignment_number, base_hash, rubric, changes, measured, first}]) en questions
+ * ([{assignment_number, questions: [{tekst, bij_beurten}]}]). Elk voorstel en elke reeks vragen wordt hier opnieuw
+ * gecontroleerd; wat niet deugt wordt overgeslagen en geteld in de taakmelding. Het rapport wordt hoe dan ook bewaard.
+ */
+function finishAiLearn(PDO $db, int $jobId, string $agentId, array $p): array {
+    $html = is_string($p['html'] ?? null) ? $p['html'] : null;
+    $error = is_string($p['error'] ?? null) ? $p['error'] : null;
+    $proposals = is_array($p['proposals'] ?? null) ? $p['proposals'] : [];
+    $questions = is_array($p['questions'] ?? null) ? $p['questions'] : [];
+    return finishAgentJob($db, 'ai_learn', $jobId, $agentId, $html, $error, function (array $job) use ($db, $proposals, $questions) {
+        $counts = ['proposals' => 0, 'refused' => 0, 'questions' => 0, 'questions_refused' => 0];
+        foreach ($proposals as $proposal) {
+            $ok = is_array($proposal) && storeRubricProposal($db, $job, $proposal) === null;
+            $counts[$ok ? 'proposals' : 'refused']++;
+        }
+        foreach ($questions as $set) {
+            $ok = is_array($set) && storeLearnQuestions($db, $job, $set) === null;
+            $counts[$ok ? 'questions' : 'questions_refused']++;
+        }
+        return learnJobMessage($counts);
+    });
+}
+
+/**
+ * Taakmelding van een leerronde: "2 voorstellen, 1 geweigerd, 1 opdracht met vragen".
+ */
+function learnJobMessage(array $c): string {
+    $parts = [];
+    if ($c['proposals'] || $c['refused']) {
+        $parts[] = $c['proposals'] . ' voorstel' . ($c['proposals'] === 1 ? '' : 'len');
+    }
+    if ($c['refused']) {
+        $parts[] = $c['refused'] . ' geweigerd';
+    }
+    if ($c['questions']) {
+        $parts[] = $c['questions'] . ' opdracht' . ($c['questions'] === 1 ? '' : 'en') . ' met vragen';
+    }
+    if ($c['questions_refused']) {
+        $parts[] = $c['questions_refused'] . ' reeks vragen geweigerd';
+    }
+    return $parts ? 'Rapport klaar: ' . implode(', ', $parts) : 'Rapport klaar, geen voorstellen';
+}
+
+/**
+ * De opdracht uit een voorstel of vragenreeks: hoort bij het spel van de taak en bij de gekozen opdrachten.
+ */
+function learnJobAssignment(PDO $db, array $job, $number): ?array {
+    $chosen = array_map('intval', (array)(jobParams($job)['assignments'] ?? []));
+    if (!is_int($number) && !ctype_digit((string)$number)) {
+        return null;
+    }
+    if ($chosen && !in_array((int)$number, $chosen, true)) {
+        return null;
+    }
+    $stmt = $db->prepare("SELECT * FROM assignments WHERE game_id = ? AND assignment_number = ?");
+    $stmt->execute([(int)$job['game_id'], (int)$number]);
+    return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+
+/**
+ * Bewaart één voorstel bij de opdracht (vervangt een ouder voorstel). Foutmelding of null. `base_hash` moet de hash
+ * van de rubric van nu zijn ('' = er was geen rubric, een eerste rubric): anders is de rubric intussen veranderd
+ * en meet het voorstel iets wat er niet meer is.
+ */
+function storeRubricProposal(PDO $db, array $job, array $proposal): ?string {
+    $a = learnJobAssignment($db, $job, $proposal['assignment_number'] ?? null);
+    if (!$a) {
+        return 'onbekende opdracht';
+    }
+    $current = decodeRubric($a['ai_rubric']);
+    if (!is_string($proposal['base_hash'] ?? null) || $proposal['base_hash'] !== rubricHash($current)) {
+        return 'de rubric is intussen veranderd';
+    }
+    if (!is_array($proposal['rubric'] ?? null) || validateRubricProposal($current, $proposal['rubric']) !== null) {
+        return 'ongeldig voorstel';
+    }
+    $changes = is_array($proposal['changes'] ?? null) ? array_values($proposal['changes']) : [];
+    if ($current !== null && (!$changes || count($changes) > AI_LEARN_MAX_CHANGES)) {
+        return 'geen of te veel wijzigingen';
+    }
+    if ($current !== null && rubricHash($proposal['rubric']) === rubricHash($current)) {
+        return 'het voorstel is gelijk aan de huidige rubric';
+    }
+    $json = json_encode([
+        'job_id' => (int)$job['id'],
+        'created_at' => gmdate('Y-m-d H:i:s'),
+        'base_hash' => $proposal['base_hash'],
+        'first' => $current === null,
+        'rubric' => normalizeRubric($proposal['rubric']),
+        'changes' => $changes,
+        'measured' => is_array($proposal['measured'] ?? null) ? $proposal['measured'] : null,
+    ], JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    if ($json === false || strlen($json) > AI_JSON_MAX_BYTES) {
+        return 'voorstel te groot';
+    }
+    $db->prepare("UPDATE assignments SET ai_rubric_proposal = ? WHERE id = ?")->execute([$json, (int)$a['id']]);
+    logAudit($db, null, 'ASSIGNMENT_RUBRIC_PROPOSAL', "AI-leerronde (taak #{$job['id']}) stelt een " . ($current === null ? 'eerste rubric' : 'aanpassing van de rubric')
+        . " voor bij opdracht #{$a['assignment_number']} (ID {$a['id']}, spel #{$job['game_id']})");
+    return null;
+}
+
+/**
+ * Bewaart de vragen van de leer-agent bij één opdracht: 1 tot AI_LEARN_MAX_QUESTIONS, elk met tekst en minstens één
+ * beurt (een teambericht van dat level in dit spel), en niet in de laatste ronde. Oudere vragen bij deze opdracht
+ * die nog open stonden vervallen. Foutmelding of null.
+ */
+function storeLearnQuestions(PDO $db, array $job, array $set): ?string {
+    $a = learnJobAssignment($db, $job, $set['assignment_number'] ?? null);
+    if (!$a) {
+        return 'onbekende opdracht';
+    }
+    if (max(aiLearnRound($db, (int)$a['id']), (int)(jobParams($job)['round'] ?? 1)) >= AI_LEARN_MAX_ROUNDS) {
+        return 'laatste ronde: geen vragen meer';
+    }
+    $items = is_array($set['questions'] ?? null) ? array_values($set['questions']) : [];
+    if (!$items || count($items) > AI_LEARN_MAX_QUESTIONS) {
+        return 'geef 1 tot ' . AI_LEARN_MAX_QUESTIONS . ' vragen';
+    }
+    $turn = $db->prepare("SELECT COUNT(*) FROM team_messages tm JOIN teams t ON t.id = tm.team_id
+        WHERE tm.id = ? AND t.game_id = ? AND tm.assignment_number = ? AND tm.sender = 'team'");
+    $clean = [];
+    foreach ($items as $q) {
+        $text = is_array($q) ? aiString($q['tekst'] ?? '', 1000) : '';
+        $turns = [];
+        foreach (is_array($q['bij_beurten'] ?? null) ? $q['bij_beurten'] : [] as $id) {
+            $turn->execute([(int)$id, (int)$job['game_id'], (int)$a['assignment_number']]);
+            if ((int)$turn->fetchColumn() === 1) {
+                $turns[] = (int)$id;
+            }
+        }
+        if ($text === '' || !$turns) {
+            return 'elke vraag heeft een tekst en minstens één beurt van deze opdracht';
+        }
+        $clean[] = ['tekst' => $text, 'bij_beurten' => array_values(array_unique($turns))];
+    }
+    foreach (learnQuestions($db, (int)$a['id']) as $old) {
+        if ($old['answer'] === null) {
+            $db->prepare("INSERT INTO assignment_ai_dialog (assignment_id, role, message, kind, job_id) VALUES (?, 'teacher', ?, 'learn', ?)")
+               ->execute([(int)$a['id'], json_encode(['vraag' => $old['id'], 'vervallen' => true]), $old['job_id']]);
+        }
+    }
+    $insert = $db->prepare("INSERT INTO assignment_ai_dialog (assignment_id, role, message, kind, job_id, created_at) VALUES (?, 'ai', ?, 'learn', ?, datetime('now'))");
+    foreach ($clean as $q) {
+        $insert->execute([(int)$a['id'], json_encode($q, JSON_UNESCAPED_UNICODE), (int)$job['id']]);
+    }
+    logAudit($db, null, 'ASSIGNMENT_AI_LEARN_QUESTIONS', count($clean) . " vragen van de AI-leerronde (taak #{$job['id']}) bij opdracht #{$a['assignment_number']} (ID {$a['id']}, spel #{$job['game_id']})");
+    return null;
+}
+
+/**
+ * Het voorstel van de leerronde bij een opdracht (gedecodeerd, met 'expired': de rubric is sinds het voorstel
+ * veranderd), of null.
+ */
+function rubricProposal(array $assignment): ?array {
+    $proposal = json_decode((string)($assignment['ai_rubric_proposal'] ?? ''), true);
+    if (!is_array($proposal) || !is_array($proposal['rubric'] ?? null)) {
+        return null;
+    }
+    $proposal['expired'] = (string)($proposal['base_hash'] ?? '') !== rubricHash(decodeRubric($assignment['ai_rubric'] ?? null));
+    return $proposal;
+}
+
+/**
+ * Een operator neemt het voorstel van de leerronde over. Een aanpassing van een bestaande rubric houdt de status
+ * (goedgekeurd blijft goedgekeurd: overnemen ís de goedkeuring), en de tussenstand van teams blijft staan omdat de
+ * aspectnamen niet veranderen. Een eerste rubric wordt concept, of met $approve meteen goedgekeurd; dan wordt de
+ * tussenstand van die opdracht voor alle teams gewist, want die gebruikte aspectnamen die de beoordelaar zonder
+ * rubric zelf koos en die niet op de nieuwe rubric passen. Weigert een verlopen voorstel (de rubric veranderde
+ * intussen). Foutmelding of null.
+ */
+function applyRubricProposal(PDO $db, int $assignmentId, int $gameId, ?int $userId, bool $approve = false): ?string {
+    $a = findAssignmentInGame($db, $assignmentId, $gameId);
+    if (!$a) {
+        return 'Deze opdracht hoort niet bij het actieve spel.';
+    }
+    $proposal = rubricProposal($a);
+    if (!$proposal) {
+        return 'Er is geen voorstel om over te nemen.';
+    }
+    if ($proposal['expired']) {
+        return 'De rubric is veranderd sinds dit voorstel; het is verlopen. Start een nieuwe AI-leerronde.';
+    }
+    $current = decodeRubric($a['ai_rubric']);
+    if ($error = validateRubricProposal($current, $proposal['rubric'])) {
+        return "Het voorstel is niet geldig: $error";
+    }
+    $first = $current === null;
+    $status = $first ? ($approve ? 'approved' : 'draft') : (($a['ai_rubric_status'] ?? '') === 'approved' ? 'approved' : 'draft');
+    $db->beginTransaction();
+    try {
+        $db->prepare("UPDATE assignments SET ai_rubric = ?, ai_rubric_status = ?, ai_rubric_proposal = NULL WHERE id = ? AND game_id = ?")
+           ->execute([json_encode(normalizeRubric($proposal['rubric']), JSON_UNESCAPED_UNICODE), $status, $assignmentId, $gameId]);
+        recordRubricVersion($db, $gameId, $assignmentId, $proposal['rubric'], 'leerronde', isset($proposal['job_id']) ? (int)$proposal['job_id'] : null, $userId);
+        $cleared = 0;
+        if ($first) {
+            $stmt = $db->prepare("DELETE FROM ai_team_progress WHERE game_id = ? AND assignment_number = ?");
+            $stmt->execute([$gameId, (int)$a['assignment_number']]);
+            $cleared = $stmt->rowCount();
+        }
+        logAudit($db, $userId, 'ASSIGNMENT_RUBRIC_PROPOSAL_APPLY', "Voorstel van de AI-leerronde overgenomen bij opdracht #{$a['assignment_number']} (ID $assignmentId, spel #$gameId)"
+            . ($first ? ', eerste rubric als ' . ($status === 'approved' ? 'goedgekeurd' : 'concept') . ", tussenstand van $cleared team(s) gewist" : ", status $status"));
+        $db->commit();
+    } catch (Throwable $e) {
+        $db->rollBack();
+        throw $e;
+    }
+    return null;
+}
+
+function rejectRubricProposal(PDO $db, int $assignmentId, int $gameId, ?int $userId): ?string {
+    $a = findAssignmentInGame($db, $assignmentId, $gameId);
+    if (!$a) {
+        return 'Deze opdracht hoort niet bij het actieve spel.';
+    }
+    if (!rubricProposal($a)) {
+        return 'Er is geen voorstel om te verwerpen.';
+    }
+    $db->prepare("UPDATE assignments SET ai_rubric_proposal = NULL WHERE id = ? AND game_id = ?")->execute([$assignmentId, $gameId]);
+    logAudit($db, $userId, 'ASSIGNMENT_RUBRIC_PROPOSAL_REJECT', "Voorstel van de AI-leerronde verworpen bij opdracht #{$a['assignment_number']} (ID $assignmentId, spel #$gameId)");
+    return null;
+}
+
+/**
+ * Een open vraag van de leerronde in dit spel, met de opdracht erbij, of null.
+ */
+function findOpenLearnQuestion(PDO $db, int $questionId, int $gameId): ?array {
+    $stmt = $db->prepare("SELECT d.*, a.id AS a_id, a.assignment_number, a.game_id FROM assignment_ai_dialog d JOIN assignments a ON a.id = d.assignment_id
+        WHERE d.id = ? AND d.kind = 'learn' AND d.role = 'ai' AND a.game_id = ?");
+    $stmt->execute([$questionId, $gameId]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$row) {
+        return null;
+    }
+    foreach (learnQuestions($db, (int)$row['a_id']) as $q) {
+        if ($q['id'] === $questionId) {
+            return $q['answer'] === null ? $q + ['assignment_id' => (int)$row['a_id'], 'assignment_number' => (int)$row['assignment_number']] : null;
+        }
+    }
+    return null;
+}
+
+/**
+ * Antwoord van de operator op een vraag van de leerronde ($answer: ['antwoord' => tekst] of ['label' => 'goed'|'niet_goed']
+ * of ['overgeslagen' => true]). Verandert niets aan de rubric, de rubricstatus of ai_design_status, en gaat niet naar
+ * de beoordelaar: het is invoer voor de leer-agent. Zijn alle vragen van de opdracht beantwoord of overgeslagen en is
+ * er minstens één echt antwoord bij, dan staat er een vervolgronde voor alleen die opdracht klaar.
+ * Geeft ['error' => ?string, 'job_id' => ?int, 'notice' => ?string].
+ */
+function recordLearnAnswer(PDO $db, int $questionId, array $game, array $answer, ?int $userId): array {
+    $q = findOpenLearnQuestion($db, $questionId, (int)$game['id']);
+    if (!$q) {
+        return ['error' => 'Deze vraag bestaat niet (meer) of is al beantwoord.', 'job_id' => null, 'notice' => null];
+    }
+    $db->prepare("INSERT INTO assignment_ai_dialog (assignment_id, role, message, teacher_id, kind, job_id) VALUES (?, 'teacher', ?, ?, 'learn', ?)")
+       ->execute([$q['assignment_id'], json_encode(['vraag' => $questionId] + $answer, JSON_UNESCAPED_UNICODE), $userId, $q['job_id']]);
+    $skipped = !empty($answer['overgeslagen']);
+    logAudit($db, $userId, $skipped ? 'ASSIGNMENT_AI_LEARN_SKIP' : 'ASSIGNMENT_AI_LEARN_ANSWER', ($skipped ? 'Vraag van de AI-leerronde overgeslagen' : 'Operator beantwoordde een vraag van de AI-leerronde')
+        . " bij opdracht #{$q['assignment_number']} (vraag #$questionId, ID {$q['assignment_id']}, spel #{$game['id']})");
+    $questions = learnQuestions($db, $q['assignment_id']);
+    $open = array_filter($questions, function ($x) { return $x['answer'] === null; });
+    if ($open) {
+        return ['error' => null, 'job_id' => null, 'notice' => 'Nog ' . count($open) . ' vraag/vragen open bij deze opdracht; daarna kijkt de AI opnieuw.'];
+    }
+    $answered = array_filter($questions, function ($x) use ($q) {
+        return $x['job_id'] === $q['job_id'] && $x['answer'] && !$x['answer']['overgeslagen'] && !$x['answer']['vervallen'];
+    });
+    if (!$answered) {
+        return ['error' => null, 'job_id' => null, 'notice' => null];
+    }
+    $job = enqueueAiLearn($db, $game, [$q['assignment_number']], (int)$userId, 'vervolgronde na een antwoord', AI_LEARN_MAX_ROUNDS);
+    if (is_string($job)) {
+        return ['error' => null, 'job_id' => null, 'notice' => 'Je antwoord is bewaard. ' . $job . ' Het antwoord gaat mee in de volgende leerronde van deze opdracht.'];
+    }
+    return ['error' => null, 'job_id' => $job, 'notice' => null];
+}
+
+function addLearnAnswer(PDO $db, int $questionId, array $game, string $text, ?int $userId): array {
+    $text = trim($text);
+    if ($text === '') {
+        return ['error' => 'Typ eerst een antwoord.', 'job_id' => null, 'notice' => null];
+    }
+    return recordLearnAnswer($db, $questionId, $game, ['antwoord' => textCut($text, AI_TEXT_MAX_LENGTH)], $userId);
+}
+
+function skipLearnQuestion(PDO $db, int $questionId, array $game, ?int $userId): array {
+    return recordLearnAnswer($db, $questionId, $game, ['overgeslagen' => true], $userId);
+}
+
+/**
+ * "Dit antwoord was goed / niet goed" bij een vraag over één beurt: zet het oordeel van de operator op de
+ * beoordeling van die beurt (agree als het de AI van toen gelijk geeft, anders disagree met de passende reden), zodat
+ * het ook meetelt in de overeenstemming en een latere replay, en telt als antwoord op de vraag.
+ */
+function labelLearnTurn(PDO $db, int $questionId, array $game, bool $good, ?int $userId): array {
+    $q = findOpenLearnQuestion($db, $questionId, (int)$game['id']);
+    if (!$q || count($q['bij_beurten']) !== 1) {
+        return ['error' => 'Bij deze vraag kun je geen label geven.', 'job_id' => null, 'notice' => null];
+    }
+    $stmt = $db->prepare("SELECT * FROM ai_evaluations WHERE game_id = ? AND message_id = ? AND decision != 'stale' ORDER BY id DESC LIMIT 1");
+    $stmt->execute([(int)$game['id'], $q['bij_beurten'][0]]);
+    $e = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$e) {
+        return ['error' => 'De AI heeft dit bericht niet beoordeeld.', 'job_id' => null, 'notice' => null];
+    }
+    $passed = $e['intent'] === 'antwoord' && in_array($e['verdict'], ['voldoende', 'goed'], true);
+    $agree = $passed === $good;
+    $reason = $agree ? null : ($e['intent'] !== 'antwoord' ? 'intentie' : ($good ? 'te_streng' : 'te_soepel'));
+    setTeacherVerdict($db, (int)$e['id'], (int)$game['id'], $agree ? 'agree' : 'disagree', $userId, $reason, null);
+    return recordLearnAnswer($db, $questionId, $game, ['label' => $good ? 'goed' : 'niet_goed'], $userId);
+}
+
+/**
+ * Per opdracht van het spel: is er een voorstel van de leerronde, en hoeveel vragen staan open? Voor de badges in
+ * assignments.php (?ajax=design_overview). [assignment_id => ['proposal' => bool, 'expired' => bool, 'questions' => int]]
+ */
+function learnOverview(PDO $db, int $gameId): array {
+    $stmt = $db->prepare("SELECT * FROM assignments WHERE game_id = ?");
+    $stmt->execute([$gameId]);
+    $out = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $a) {
+        $proposal = rubricProposal($a);
+        $open = count(array_filter(learnQuestions($db, (int)$a['id']), function ($q) { return $q['answer'] === null; }));
+        if ($proposal || $open) {
+            $out[(int)$a['id']] = ['proposal' => $proposal !== null, 'expired' => $proposal ? $proposal['expired'] : false, 'questions' => $open];
+        }
+    }
+    return $out;
 }

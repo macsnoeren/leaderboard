@@ -116,6 +116,25 @@ class ApiClient:
         body.update({"html": html} if error is None else {"error": error})
         return self._post("submit_replay", body, ok_statuses=(200,))
 
+    def claim_learn(self):
+        """De oudste AI-leerronde in de wachtrij, met alle gegevens (aiLearnData() in conf/ai.php), of None."""
+        return (self._post("claim_learn", {}) or {}).get("job")
+
+    def learn_progress(self, job_id, progress, message):
+        """False als de leerronde niet (meer) van deze agent is."""
+        status, _ = self._request("POST", "learn_progress", {"job_id": job_id, "agent_id": self.agent_id,
+                                                              "progress": int(progress), "message": message})
+        return status == 200
+
+    def submit_learn(self, job_id, html=None, error=None, proposals=None, questions=None):
+        """Rapport plus voorstellen en vragen (de server controleert ze opnieuw), of een fout."""
+        body = {"job_id": job_id}
+        if error is not None:
+            body["error"] = error
+        else:
+            body.update({"html": html, "proposals": proposals or [], "questions": questions or []})
+        return self._post("submit_learn", body, ok_statuses=(200,))
+
     def heartbeat(self, model_ok):
         return self._post("heartbeat", {"model_ok": bool(model_ok)})
 

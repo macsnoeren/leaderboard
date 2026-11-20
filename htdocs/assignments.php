@@ -98,6 +98,77 @@ function rubricVersion(array $a): string {
     return md5((string)$a['ai_rubric'] . '|' . $a['ai_rubric_status']);
 }
 
+// Badge in de lijst voor de AI-leerronde: een voorstel om na te kijken en/of open vragen (learnOverview())
+function learnBadge(?array $info): string {
+    if (!$info) {
+        return '';
+    }
+    $html = '';
+    if ($info['proposal']) {
+        $html .= '<span class="badge ' . ($info['expired'] ? '' : 'badge-info') . '" title="Voorstel van de AI-leerronde">' . icon('trending-up')
+            . ($info['expired'] ? 'Voorstel verlopen' : 'Rubric-voorstel') . '</span> ';
+    }
+    if ($info['questions'] > 0) {
+        $html .= '<span class="badge badge-warning" title="De AI-leerronde heeft een vraag over de beoordeling">' . icon('message')
+            . ($info['questions'] === 1 ? '1 vraag' : $info['questions'] . ' vragen') . ' over de beoordeling</span>';
+    }
+    return $html;
+}
+
+// Een teambericht waar een vraag van de leerronde over gaat, met de teamnaam (door de pagina, het model kent die niet),
+// wat de AI toen deed en het oordeel van de operator. Alleen berichten van dit spel.
+function learnTurnHtml(PDO $db, int $gameId, int $messageId): string {
+    $stmt = $db->prepare("SELECT tm.message, tm.created_at, t.team_name FROM team_messages tm JOIN teams t ON t.id = tm.team_id
+        WHERE tm.id = ? AND t.game_id = ? AND tm.sender = 'team'");
+    $stmt->execute([$messageId, $gameId]);
+    $m = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$m) {
+        return '<div class="muted small">Bericht ' . $messageId . ' bestaat niet meer.</div>';
+    }
+    $stmt = $db->prepare("SELECT verdict, decision, intent, teacher_verdict FROM ai_evaluations WHERE game_id = ? AND message_id = ? AND decision != 'stale' ORDER BY id DESC LIMIT 1");
+    $stmt->execute([$gameId, $messageId]);
+    $e = $stmt->fetch(PDO::FETCH_ASSOC);
+    $ai = $e ? 'AI: ' . htmlspecialchars((string)$e['intent']) . ($e['verdict'] ? ', ' . htmlspecialchars($e['verdict']) : '') . ' → ' . htmlspecialchars((string)$e['decision']) : 'Niet door de AI beoordeeld';
+    $op = $e && $e['teacher_verdict'] ? ' · operator: AI had ' . ($e['teacher_verdict'] === 'agree' ? 'gelijk' : 'ongelijk') : '';
+    return '<div class="learn-turn"><div class="bubble-meta"><strong>' . htmlspecialchars($m['team_name']) . '</strong><time>' . htmlspecialchars(formatDateTime($m['created_at']))
+        . '</time></div><div>' . nl2br(htmlspecialchars($m['message'])) . '</div><div class="muted small">' . $ai . $op . '</div></div>';
+}
+
+// Een rubric als tabel om te lezen (geen formulier), met de cellen en regels die afwijken van $compare gemarkeerd
+function rubricReadOnly(array $rubric, ?array $compare = null): string {
+    $old = $compare ? normalizeRubric($compare) : null;
+    $mark = function (string $text, bool $changed): string {
+        return $changed ? '<mark class="learn-new">' . htmlspecialchars($text) . '</mark>' : htmlspecialchars($text);
+    };
+    $html = '<p class="text-sm"><strong>Kern:</strong> ' . $mark((string)$rubric['kern'], $old !== null && $old['kern'] !== $rubric['kern']) . '</p>';
+    $html .= '<div class="table-scroll"><table class="table table-compact"><thead><tr><th>Aspect</th><th>Onvoldoende</th><th>Voldoende</th><th>Goed</th></tr></thead><tbody>';
+    foreach ($rubric['aspecten'] as $i => $a) {
+        $o = $old['aspecten'][$i] ?? null;
+        $html .= '<tr><td><strong>' . htmlspecialchars($a['naam']) . '</strong><br><span class="muted small">' . ($a['verplicht'] ? 'verplicht' : 'niet verplicht') . '</span></td>';
+        foreach (AI_VERDICTS as $level) {
+            $html .= '<td>' . $mark((string)$a[$level], $old !== null && ($o === null || $o[$level] !== $a[$level])) . '</td>';
+        }
+        $html .= '</tr>';
+    }
+    $html .= '</tbody></table></div>';
+    foreach (['ook_goed' => 'Ook goed', 'veelgemaakte_fouten' => 'Veelgemaakte fouten', 'verduidelijkingen_vraag' => 'Verduidelijkingen van de vraag'] as $field => $label) {
+        $items = $rubric[$field] ?? [];
+        $removed = $old ? array_diff($old[$field], $items) : [];
+        if (!$items && !$removed) {
+            continue;
+        }
+        $html .= '<div class="text-sm" style="margin-top: 8px;"><strong>' . $label . '</strong><ul>';
+        foreach ($items as $item) {
+            $html .= '<li>' . $mark($item, $old !== null && !in_array($item, $old[$field], true)) . '</li>';
+        }
+        foreach ($removed as $item) {
+            $html .= '<li><del>' . htmlspecialchars($item) . '</del> <span class="muted small">(weggehaald)</span></li>';
+        }
+        $html .= '</ul></div>';
+    }
+    return $html;
+}
+
 // Haal opdracht op als er een bewerking is gevraagd
 $edit_assignment = null;
 if (isset($_GET['edit'])) {
@@ -149,6 +220,7 @@ if (($_GET['ajax'] ?? '') === 'design_overview') {
     $rows = [];
     $pending = 0;
     $questions = 0;
+    $learn = learnOverview($db, $gameId);
     foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $a) {
         $design = $a['ai_design_status'] ?: 'idle';
         $rubric = $a['ai_rubric_status'] ?: 'none';
@@ -158,6 +230,7 @@ if (($_GET['ajax'] ?? '') === 'design_overview') {
             'rubric_badge' => rubricStatusBadge($rubric),
             'design_badge' => designStatusBadge($design),
             'design_status' => $design,
+            'learn_badge' => learnBadge($learn[(int)$a['id']] ?? null),
         ];
     }
     header('Content-Type: application/json');
@@ -335,6 +408,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         redirect("assignments.php?edit=$id#ai-panel");
     }
 
+    // AI-leerronde: een voorstel overnemen (eerste rubric: als concept of meteen goedgekeurd) of verwerpen
+    if (in_array($_POST['action'], ['proposal_apply', 'proposal_apply_approve', 'proposal_reject'], true)) {
+        $id = (int)($_POST['assignment_id'] ?? 0);
+        $error = $_POST['action'] === 'proposal_reject'
+            ? rejectRubricProposal($db, $id, $gameId, $userId)
+            : applyRubricProposal($db, $id, $gameId, $userId, $_POST['action'] === 'proposal_apply_approve');
+        $done = ['proposal_apply' => 'Voorstel overgenomen. Je kunt de rubric hieronder nog verder aanpassen.',
+                 'proposal_apply_approve' => 'Voorstel overgenomen en goedgekeurd: deze opdracht is AI-klaar.',
+                 'proposal_reject' => 'Voorstel verworpen.'];
+        flash($error ? 'error' : 'success', $error ?? $done[$_POST['action']]);
+        redirect("assignments.php?edit=$id#rubric");
+    }
+
+    // AI-leerronde: een vraag beantwoorden, overslaan of met een label beantwoorden. Verandert de rubric niet; als alle
+    // vragen van de opdracht afgehandeld zijn, staat er een vervolgronde voor alleen deze opdracht klaar.
+    if (in_array($_POST['action'], ['learn_answer', 'learn_skip', 'learn_label'], true)) {
+        $id = (int)($_POST['assignment_id'] ?? 0);
+        $questionId = (int)($_POST['question_id'] ?? 0);
+        if ($_POST['action'] === 'learn_answer') {
+            $result = addLearnAnswer($db, $questionId, $game, (string)($_POST['answer'] ?? ''), $userId);
+        } elseif ($_POST['action'] === 'learn_skip') {
+            $result = skipLearnQuestion($db, $questionId, $game, $userId);
+        } else {
+            $result = labelLearnTurn($db, $questionId, $game, ($_POST['good'] ?? '') === '1', $userId);
+        }
+        if ($result['error']) {
+            flash('error', $result['error']);
+        } elseif ($result['job_id']) {
+            flash('success', 'Bedankt. De AI kijkt opnieuw naar deze opdracht (zie Taken); een voorstel verschijnt hier.');
+        } else {
+            flash('success', $result['notice'] ?? ($_POST['action'] === 'learn_skip' ? 'Vraag overgeslagen; de AI stelt hem niet opnieuw.' : 'Antwoord bewaard.'));
+        }
+        redirect("assignments.php?edit=$id#learn-questions");
+    }
+
     // Laat de AI in één keer een rubric voorstellen voor alle opdrachten die er nog geen hebben
     if ($_POST['action'] === 'request_design_all') {
         $c = requestDesignAll($db, $gameId, $userId);
@@ -466,6 +574,8 @@ foreach ($assignments as $a) {
         $designNeedRubric++;
     }
 }
+// Voorstellen en open vragen van de AI-leerronde per opdracht (badge in de lijst)
+$learnOverview = learnOverview($db, $gameId);
 // Opdrachten 1..K liggen vast (teams zijn er al mee bezig geweest); de rest kun je verslepen
 $lockLevel = assignmentLockLevel($db, $gameId);
 $movableCount = count(array_filter($assignments, fn($a) => (int)$a['assignment_number'] > $lockLevel));
@@ -499,6 +609,10 @@ if ($edit_assignment) {
     }
     $designStatus = $edit_assignment['ai_design_status'] ?: 'idle';
     $canRequestAi = trim((string)$edit_assignment['instruction']) !== '' && trim((string)$edit_assignment['criteria']) !== '';
+    // AI-leerronde: voorstel en vragen bij deze opdracht
+    $proposal = rubricProposal($edit_assignment);
+    $learnQuestions = learnQuestions($db, (int)$edit_assignment['id']);
+    $openLearnQuestions = array_values(array_filter($learnQuestions, function ($q) { return $q['answer'] === null; }));
 }
 // Huidige bijlage van de opdracht die bewerkt wordt: naam, grootte (null = ontbreekt op de server) en link
 $attachment = null;
@@ -520,6 +634,10 @@ $extraCSS = '
     .title-link { background: none; border: none; padding: 0; font: inherit; font-weight: 650; color: var(--text); cursor: pointer; text-align: left; overflow-wrap: anywhere; }
     .title-link:hover { color: var(--brand); text-decoration: underline; }
     .ai-status { margin-bottom: 12px; }
+    mark.learn-new { background: var(--success-soft); color: var(--success); border-radius: 3px; padding: 0 3px; }
+    .learn-question { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
+    .learn-question:first-of-type { border-top: none; padding-top: 0; margin-top: 0; }
+    .learn-turn { background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 10px; margin-top: 6px; font-size: 14px; }
     .ai-status:empty { display: none; }
     #rubric-notice { display: none; }
     .rubric-table { min-width: 640px; }
@@ -752,6 +870,126 @@ include 'admin_header.php';
                 </form>
             </div>
 
+            <?php if ($proposal): $first = !empty($proposal['first']); $m = $proposal['measured'] ?? null; ?>
+            <div class="card" id="learn-proposal">
+                <div class="card-header">
+                    <div class="card-title"><?= icon('trending-up') ?><?= $first ? 'De AI stelt een eerste rubric voor' : 'De AI stelt een aanpassing van de rubric voor' ?></div>
+                    <?php if (!empty($proposal['job_id'])): ?><a href="job_download.php?id=<?= (int)$proposal['job_id'] ?>" class="btn btn-sm btn-ghost"><?= icon('download') ?>Rapport</a><?php endif; ?>
+                </div>
+                <?php if ($proposal['expired']): ?>
+                    <?= alertBox('warning', '<strong>Verlopen.</strong> De rubric is veranderd sinds de AI-leerronde dit voorstelde, dus de meting gaat over een andere rubric. Verwerp het voorstel, of start een nieuwe AI-leerronde.') ?>
+                <?php else: ?>
+                    <p class="muted text-sm" style="margin-bottom: 12px;">Uit de AI-leerronde van <?= htmlspecialchars(formatDateTime((string)($proposal['created_at'] ?? ''))) ?>. Op grond van de oordelen van operators en gemeten op de bekende berichten. Er verandert niets aan het spel tot je het overneemt.</p>
+                <?php endif; ?>
+                <?php if ($m): ?>
+                    <div class="table-scroll"><table class="table table-compact"><thead><tr><th></th><th class="col-num">Eens met de operator</th><th class="col-num">Strenger</th><th class="col-num">Soepeler</th><th class="col-num">Onterechte level-ups</th></tr></thead><tbody>
+                        <?php foreach (['current' => $first ? 'Zoals nu' : 'Huidige rubric', 'proposal' => 'Voorstel'] as $key => $label): $c = $m[$key] ?? null; ?>
+                            <tr><td><?= $label ?></td><?php if ($c): ?><td class="col-num"><?= (int)$c['eens'] ?></td><td class="col-num"><?= (int)$c['strenger'] ?></td><td class="col-num"><?= (int)$c['soepeler'] ?></td><td class="col-num"><?= (int)$c['onterechte_level_ups'] ?></td><?php else: ?><td colspan="4" class="muted">geen vergelijking: de opdracht was niet te beoordelen</td><?php endif; ?></tr>
+                        <?php endforeach; ?>
+                    </tbody></table></div>
+                    <p class="muted small">Gemeten op <?= (int)($m['turns'] ?? 0) ?> beurt(en). De meting laat zien dat het voorstel de bekende fouten verhelpt, niet dat het bij nieuwe teams beter gaat.</p>
+                <?php endif; ?>
+                <?php if (!empty($proposal['changes'])): ?>
+                    <div class="section-label">Wijzigingen</div>
+                    <ul class="text-sm">
+                        <?php foreach ($proposal['changes'] as $c): ?>
+                            <li><strong><?= htmlspecialchars((string)($c['veld'] ?? '')) ?></strong> (<?= htmlspecialchars((string)($c['actie'] ?? '')) ?>): <?= htmlspecialchars((string)($c['tekst'] ?? '')) ?><?php if (!empty($c['oud'])): ?> <span class="muted">(was: <?= htmlspecialchars((string)$c['oud']) ?>)</span><?php endif; ?><?php if (!empty($c['waarom'])): ?><br><span class="muted small"><?= htmlspecialchars((string)$c['waarom']) ?></span><?php endif; ?></li>
+                        <?php endforeach; ?>
+                    </ul>
+                <?php endif; ?>
+                <div class="section-label"><?= $first ? 'Voorgestelde rubric' : 'De rubric met het voorstel (gemarkeerd: wat verandert)' ?></div>
+                <?= rubricReadOnly($proposal['rubric'], $first ? null : $rubric) ?>
+                <?php if ($first && !$proposal['expired']): ?>
+                    <?php $criteriaGraded = (int)($game['ai_grade_without_rubric'] ?? 0) === 1 && trim((string)$edit_assignment['criteria']) !== ''; ?>
+                    <p class="text-sm" style="margin-top: 12px;"><?= $criteriaGraded
+                        ? 'De AI beoordeelt deze opdracht nu op de criteria. Na goedkeuren beoordeelt ze met deze rubric.'
+                        : 'Deze opdracht is nu niet door de AI te beoordelen: de AI doet alleen suggesties. Na <strong>goedkeuren</strong> gaan de modi <em>Antwoorden</em> en <em>Automatisch</em> voor deze opdracht werken. Neem het daarom eerst over als concept en kijk de rubric na.' ?>
+                        Overnemen wist de AI-tussenstand van alle teams op dit level: die gebruikte aspectnamen die niet bij de nieuwe rubric horen. De volgende beoordeling bouwt hem opnieuw op uit de hele chat.</p>
+                <?php endif; ?>
+                <div class="card-actions" style="margin-top: 12px;">
+                    <?php if (!$proposal['expired']): ?>
+                        <form method="POST" class="inline">
+                            <?= csrfField() ?>
+                            <input type="hidden" name="action" value="proposal_apply">
+                            <input type="hidden" name="assignment_id" value="<?= (int)$edit_assignment['id'] ?>">
+                            <button type="submit" class="btn btn-primary"><?= icon('check') ?><?= $first ? 'Overnemen als concept' : 'Overnemen' ?></button>
+                        </form>
+                        <?php if ($first): ?>
+                        <form method="POST" class="inline" onsubmit="return confirm('De rubric meteen goedkeuren? De AI gaat er dan direct mee beoordelen.');">
+                            <?= csrfField() ?>
+                            <input type="hidden" name="action" value="proposal_apply_approve">
+                            <input type="hidden" name="assignment_id" value="<?= (int)$edit_assignment['id'] ?>">
+                            <button type="submit" class="btn btn-secondary"><?= icon('check') ?>Overnemen en goedkeuren</button>
+                        </form>
+                        <?php endif; ?>
+                    <?php endif; ?>
+                    <form method="POST" class="inline">
+                        <?= csrfField() ?>
+                        <input type="hidden" name="action" value="proposal_reject">
+                        <input type="hidden" name="assignment_id" value="<?= (int)$edit_assignment['id'] ?>">
+                        <button type="submit" class="btn btn-ghost"><?= icon('x') ?>Verwerpen</button>
+                    </form>
+                </div>
+            </div>
+            <?php endif; ?>
+
+            <?php if ($learnQuestions): ?>
+            <div class="card" id="learn-questions">
+                <div class="card-title"><?= icon('message') ?>De AI heeft een vraag over de beoordeling</div>
+                <p class="muted text-sm" style="margin-bottom: 12px;">De AI-leerronde kon uit de oordelen van operators niet opmaken wat je bedoelde. Je antwoord gaat alleen naar de AI-leerronde, niet naar de beoordeling van teams: die verandert pas als je een voorstel overneemt. Zijn alle vragen beantwoord, dan kijkt de AI opnieuw naar deze opdracht.</p>
+                <?php if (!$openLearnQuestions): ?><p class="muted small">Geen open vragen.</p><?php endif; ?>
+                <?php foreach ($openLearnQuestions as $q): ?>
+                    <div class="learn-question">
+                        <div class="bubble bubble-suggestion"><div class="bubble-meta"><?= icon('bot') ?><strong>AI</strong><time><?= htmlspecialchars(formatDateTime($q['created_at'])) ?></time></div><div><?= nl2br(htmlspecialchars($q['tekst'])) ?></div></div>
+                        <details open><summary class="small">Over <?= count($q['bij_beurten']) === 1 ? 'dit bericht' : 'deze ' . count($q['bij_beurten']) . ' berichten' ?></summary>
+                            <?php foreach ($q['bij_beurten'] as $mid): ?><?= learnTurnHtml($db, $gameId, (int)$mid) ?><?php endforeach; ?>
+                        </details>
+                        <form method="POST" style="margin-top: 8px;">
+                            <?= csrfField() ?>
+                            <input type="hidden" name="action" value="learn_answer">
+                            <input type="hidden" name="assignment_id" value="<?= (int)$edit_assignment['id'] ?>">
+                            <input type="hidden" name="question_id" value="<?= (int)$q['id'] ?>">
+                            <label for="learn-answer-<?= (int)$q['id'] ?>" class="sr-only">Je antwoord</label>
+                            <textarea name="answer" id="learn-answer-<?= (int)$q['id'] ?>" rows="2" placeholder="Je antwoord…" required></textarea>
+                            <div class="card-actions">
+                                <button type="submit" class="btn btn-primary btn-sm"><?= icon('send') ?>Antwoord versturen</button>
+                            </div>
+                        </form>
+                        <div class="btn-row" style="margin-top: 6px;">
+                            <?php if (count($q['bij_beurten']) === 1): ?>
+                                <?php foreach (['1' => ['thumbs-up', 'Dit antwoord was goed'], '0' => ['thumbs-down', 'Dit antwoord was niet goed']] as $good => [$iconName, $label]): ?>
+                                <form method="POST" class="inline">
+                                    <?= csrfField() ?>
+                                    <input type="hidden" name="action" value="learn_label">
+                                    <input type="hidden" name="assignment_id" value="<?= (int)$edit_assignment['id'] ?>">
+                                    <input type="hidden" name="question_id" value="<?= (int)$q['id'] ?>">
+                                    <input type="hidden" name="good" value="<?= $good ?>">
+                                    <button type="submit" class="btn btn-secondary btn-sm" title="Zet ook het oordeel bij deze beoordeling in het AI-logboek"><?= icon($iconName) ?><?= $label ?></button>
+                                </form>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                            <form method="POST" class="inline">
+                                <?= csrfField() ?>
+                                <input type="hidden" name="action" value="learn_skip">
+                                <input type="hidden" name="assignment_id" value="<?= (int)$edit_assignment['id'] ?>">
+                                <input type="hidden" name="question_id" value="<?= (int)$q['id'] ?>">
+                                <button type="submit" class="btn btn-ghost btn-sm"><?= icon('x') ?>Sla over</button>
+                            </form>
+                        </div>
+                    </div>
+                <?php endforeach; ?>
+                <?php $answeredLearn = array_filter($learnQuestions, function ($q) { return $q['answer'] !== null; }); ?>
+                <?php if ($answeredLearn): ?>
+                    <details style="margin-top: 12px;"><summary class="small">Eerdere vragen (<?= count($answeredLearn) ?>)</summary>
+                        <?php foreach ($answeredLearn as $q): $a = $q['answer']; ?>
+                            <div class="text-sm" style="margin-top: 8px;"><strong>AI:</strong> <?= htmlspecialchars($q['tekst']) ?><br>
+                                <strong>Operator:</strong> <?= $a['overgeslagen'] ? '<span class="muted">overgeslagen</span>' : ($a['vervallen'] ? '<span class="muted">vervallen (nieuwere ronde)</span>' : ($a['label'] ? 'dit antwoord was ' . ($a['label'] === 'goed' ? 'goed' : 'niet goed') : nl2br(htmlspecialchars($a['antwoord'])))) ?></div>
+                        <?php endforeach; ?>
+                    </details>
+                <?php endif; ?>
+            </div>
+            <?php endif; ?>
+
             <div class="card" id="rubric">
                 <div class="card-header">
                     <div class="card-title"><?= icon('clipboard') ?>Rubric</div>
@@ -891,6 +1129,7 @@ include 'admin_header.php';
                                         <div class="assignment-badges" title="Rubric voor de AI">
                                             <span class="js-rubric-badge"><?= rubricStatusBadge($a['ai_rubric_status'] ?: 'none') ?></span>
                                             <span class="js-design-badge"><?= designStatusBadge($a['ai_design_status'] ?: 'idle') ?></span>
+                                            <span class="js-learn-badge"><?= learnBadge($learnOverview[(int)$a['id']] ?? null) ?></span>
                                             <?php if ((int)$a['ai_auto_allowed'] === 0): ?><span class="badge" title="Altijd door een mens"><?= icon('user') ?>mens</span><?php endif; ?>
                                         </div>
                                     </td>
@@ -1276,8 +1515,10 @@ $extraJS .= <<<'JS'
                 row.dataset.design = info.design_status;
                 const rb = row.querySelector('.js-rubric-badge');
                 const dbg = row.querySelector('.js-design-badge');
+                const lb = row.querySelector('.js-learn-badge');
                 if (rb) rb.innerHTML = info.rubric_badge;
                 if (dbg) dbg.innerHTML = info.design_badge;
+                if (lb) lb.innerHTML = info.learn_badge;
             });
             render(data.pending || 0, data.questions || 0);
             if (data.pending > 0) { schedule(); }

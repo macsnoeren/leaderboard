@@ -10,7 +10,7 @@ import sqlite3
 # Draaien alleen als er niets anders draait; een restore in de wachtrij houdt de rest tegen
 EXCLUSIVE_TYPES = ("restore", "backup")
 # Deze taken voert de AI-agent uit (via api.php, AGENT_JOB_TYPES in conf/worker.php); de worker slaat ze over
-AGENT_TYPES = ("ai_replay",)
+AGENT_TYPES = ("ai_replay", "ai_learn")
 ORPHAN_MINUTES = 10
 
 
@@ -107,7 +107,7 @@ def fail_job(conn, job_id, message):
 
 def fail_orphans(conn, minutes=ORPHAN_MINUTES):
     """Taken die running zijn zonder heartbeat van de laatste minuten (de worker stopte) worden failed.
-    Taken van de AI-agent niet: die ruimt api.php zelf op (claimAiReplay())."""
+    Taken van de AI-agent niet: die ruimt api.php zelf op (claimAgentJob() in conf/ai.php)."""
     agent = ", ".join("?" for _ in AGENT_TYPES)
     cur = conn.execute(
         "UPDATE worker_jobs SET status = 'failed', message = 'Onderbroken: de worker stopte tijdens deze taak', "

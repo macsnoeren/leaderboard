@@ -86,6 +86,19 @@ class ApiTest(unittest.TestCase):
         self.api.submit_design({"assignment_id": 3, "questions": ["Vraag?"]})
         self.assertEqual(self.last()[1]["params"], {"action": "submit_design"})
 
+    def test_learn_actions(self):
+        self.session.request.return_value = response(data={"job": {"job_id": 4}})
+        self.assertEqual(self.api.claim_learn(), {"job_id": 4})
+        self.assertEqual(self.last()[1]["params"], {"action": "claim_learn"})
+        self.session.request.return_value = response(409, {"error": "niet van jou"})
+        self.assertFalse(self.api.learn_progress(4, 50, "Opdracht 1"))
+        self.session.request.return_value = response()
+        self.api.submit_learn(4, html="<p>r</p>", proposals=[{"assignment_number": 1}], questions=[])
+        self.assertEqual(self.last()[1]["json"], {"job_id": 4, "html": "<p>r</p>", "proposals": [{"assignment_number": 1}],
+                                                  "questions": [], "agent_id": "agent-1"})
+        self.api.submit_learn(4, error="kapot")
+        self.assertEqual(self.last()[1]["json"], {"job_id": 4, "error": "kapot", "agent_id": "agent-1"})
+
     def test_token_not_in_url(self):
         self.session.request.return_value = response(data=[])
         self.api.get_pending()

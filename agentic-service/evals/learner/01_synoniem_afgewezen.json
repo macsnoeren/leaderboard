@@ -1,0 +1,148 @@
+{
+ "name": "01_synoniem_afgewezen",
+ "description": "Twee teams noemden 'de huismeester' (dezelfde persoon als de conciërge); de AI wees af, de operator zette ze door.",
+ "job": {
+  "job_id": 0,
+  "game": {
+   "name": "Eval"
+  },
+  "limits": {
+   "max_turns": 200,
+   "max_changes": 8,
+   "max_questions": 3,
+   "max_rounds": 2
+  },
+  "assignments": [
+   {
+    "number": 1,
+    "title": "De verdwenen kas",
+    "description": "Uit de kas van de school is geld verdwenen.",
+    "instruction": "Wie heeft het geld gestolen, en waarom?",
+    "criteria": "Jan de Vries, de conciërge. Motief: gokschulden; hij verduisterde de kas om zijn schuld af te lossen. 'De conciërge' zonder naam is voldoende.",
+    "time_limit": 0,
+    "has_attachment": false,
+    "rubric_status": "approved",
+    "clarifications": [],
+    "dialog": [],
+    "learn_round": 1,
+    "max_rounds": 2,
+    "rubric_hash": "h",
+    "rubric": {
+     "kern": "Het team noemt de conciërge als dader.",
+     "aspecten": [
+      {
+       "naam": "Dader",
+       "verplicht": true,
+       "onvoldoende": "Geen of een verkeerde persoon.",
+       "voldoende": "De conciërge, zonder naam.",
+       "goed": "Jan de Vries, de conciërge."
+      },
+      {
+       "naam": "Motief",
+       "verplicht": false,
+       "onvoldoende": "Geen motief.",
+       "voldoende": "Geldproblemen.",
+       "goed": "Gokschulden en de verduisterde kas."
+      }
+     ],
+     "ook_goed": [
+      "meneer De Vries"
+     ],
+     "veelgemaakte_fouten": [],
+     "verduidelijkingen_vraag": [],
+     "niveau_regel": "voldoende = alle verplichte aspecten minimaal voldoende; goed = alle aspecten goed"
+    }
+   }
+  ],
+  "teams": [
+   {
+    "team_id": 1,
+    "team_name": "Evalteam 1",
+    "current_level": 1,
+    "messages": [
+     {
+      "id": 11,
+      "level": 1,
+      "sender": "team",
+      "time": "2026-11-01 10:00:00",
+      "text": "Het was de huismeester, die zat diep in de schulden."
+     }
+    ],
+    "evaluations": [
+     {
+      "message_id": 11,
+      "level": 1,
+      "intent": "antwoord",
+      "verdict": "onvoldoende",
+      "decision": "reply",
+      "reason": "Huismeester is niet de conciërge.",
+      "reply_text": "",
+      "teacher_verdict": null,
+      "time": "2026-11-01 10:00:00",
+      "id": 11,
+      "teacher_verdict_reason": null,
+      "teacher_verdict_note": null,
+      "rubric_hash": "h",
+      "agent_version": "v",
+      "escalation_hard": false,
+      "ai_error": null,
+      "models": "m"
+     }
+    ],
+    "completed": [
+     {
+      "level": 1,
+      "accepted_message_id": 11,
+      "leveled_by": "operator",
+      "time": "2026-11-01 10:02:00"
+     }
+    ],
+    "level_downs": []
+   },
+   {
+    "team_id": 2,
+    "team_name": "Evalteam 2",
+    "current_level": 1,
+    "messages": [
+     {
+      "id": 21,
+      "level": 1,
+      "sender": "team",
+      "time": "2026-11-01 10:00:00",
+      "text": "De huismeester!"
+     }
+    ],
+    "evaluations": [
+     {
+      "message_id": 21,
+      "level": 1,
+      "intent": "antwoord",
+      "verdict": "onvoldoende",
+      "decision": "reply",
+      "reason": "Verkeerde persoon.",
+      "reply_text": "",
+      "teacher_verdict": "disagree",
+      "time": "2026-11-01 10:00:00",
+      "id": 21,
+      "teacher_verdict_reason": "te_streng",
+      "teacher_verdict_note": "De huismeester is dezelfde persoon als de conciërge.",
+      "rubric_hash": "h",
+      "agent_version": "v",
+      "escalation_hard": false,
+      "ai_error": null,
+      "models": "m"
+     }
+    ],
+    "completed": [],
+    "level_downs": []
+   }
+  ]
+ },
+ "expected": {
+  "soort": "wijzigingen",
+  "fields": [
+   "ook_goed",
+   "aspecten.Dader.voldoende"
+  ]
+ }
+}

@@ -167,7 +167,8 @@ def progress_data(conn, game):
                          "assignment_number": e["assignment_number"], "message_ref": message_ref.get(e["message_id"]),
                          **{k: e[k] for k in ("intent", "intent_json", "helper_json", "assessor_json", "validator_json", "verdict",
                                               "decision", "reason", "reply_text", "escalation_reason", "resolved_at",
-                                              "teacher_verdict", "models", "duration_ms", "created_at")}}
+                                              "teacher_verdict", "teacher_verdict_reason", "teacher_verdict_note",
+                                              "rubric_hash", "agent_version", "models", "duration_ms", "created_at")}}
                         for e in evaluations],
         "completed": [{"team_ref": team_ref.get(c["team_id"]), "team_name": c["team_name"], "assignment_number": c["assignment_number"],
                        "chat_history": c["chat_history"], "created_at": c["created_at"], "leveled_by_kind": kind(c),

@@ -2,6 +2,7 @@
 heeft (README, "Context"). Uitkomst: (uitvoer, meta) met meta = model, think, duur,
 uitvoer en redenering; meta gaat als *_json naar submit_evaluation (zichtbaar in ai_log.php).
 """
+import hashlib
 import os
 import re
 
@@ -22,6 +23,16 @@ def load_prompt(name, section=None):
     if section not in sections:
         raise KeyError(f"sectie '{section}' ontbreekt in {name}.md")
     return f"{common}\n\n{sections[section]}"
+
+
+def prompts_version(directory=_PROMPT_DIR):
+    """Vingerafdruk van alle prompts (sha256 over prompts/*.md, gesorteerd op naam, naam én inhoud): de agent stuurt
+    hem mee als agent_version, zodat de AI-leerronde ziet of een beoordeling van vóór een promptwijziging is."""
+    digest = hashlib.sha256()
+    for name in sorted(n for n in os.listdir(directory) if n.endswith(".md")):
+        with open(os.path.join(directory, name), "rb") as f:
+            digest.update(name.encode() + b"\0" + f.read() + b"\0")
+    return digest.hexdigest()
 
 
 def system_prompt(name, section=None):

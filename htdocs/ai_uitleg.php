@@ -90,6 +90,7 @@ include 'admin_header.php';
             <a href="#escalatie"><?= icon('hand') ?>Operator nodig</a>
             <a href="#controle"><?= icon('trending-up') ?>Controle achteraf</a>
             <a href="#replay"><?= icon('refresh') ?>AI-replay</a>
+            <a href="#leerronde"><?= icon('trending-up') ?>AI-leerronde</a>
             <a href="#privacy"><?= icon('lock') ?>Privacy en modellen</a>
         </div>
     </nav>
@@ -278,12 +279,22 @@ include 'admin_header.php';
         <div class="card-title"><?= icon('hand') ?>Operator nodig</div>
         <p>Twijfelt de AI, dan zie je “Operator nodig” op het dashboard, in de zijbalk en bij het team in <a href="messages.php">Berichten</a>, met het voorlopige oordeel en de reden. Het team krijgt niets, en zolang de melding openstaat stuurt de AI dat team niets en zet ze geen level.</p>
         <p>De melding is afgehandeld zodra jij het team antwoordt, het level verandert, of je een van de knoppen bij de melding gebruikt: <em>Eens → level up</em>, <em>Eens → reactie sturen</em>, <em>Oneens → zelf antwoorden</em> of <em>Afgehandeld</em>.</p>
-        <p>Wil je niet dat één openstaande melding de AI voor dat team bevriest? Zet dan in <a href="game.php">Spelinstellingen</a> de schakelaar <em>Escalaties blokkeren de AI niet</em> aan. Gewone twijfel-escalaties blijven dan wél in het <a href="ai_log.php">AI-logboek</a> staan om later na te kijken, maar de AI gaat door met automatisch beoordelen en levelen. Alleen bij mogelijke <strong>manipulatie of misleiding</strong> stopt de AI altijd, ook met die schakelaar aan.</p>
+        <p>Wil je er helemaal niet bij hoeven zijn? Zet dan in <a href="game.php">Spelinstellingen</a> de schakelaar <em>AI beslist zelf (geen operator nodig)</em> aan. In de modi <em>Antwoorden</em> en <em>Automatisch</em> vraagt de AI dan nooit meer een operator, maar beslist ze op haar oordeel:</p>
+        <ul class="plain">
+            <li><strong>Voldoende of goed</strong> is in <em>Automatisch</em> een level-up en in <em>Antwoorden</em> feedback met level-up-advies, ook als beoordelaar en validator het niet helemaal eens waren, een citaat niet klopte of de pogingslimiet bereikt is. <strong>Onvoldoende</strong> is feedback aan het team.</li>
+            <li>Feedback die de validator als <strong>verklappend</strong> ziet, gaat ook dan nooit naar het team: het team krijgt een neutrale tekst in de plaats. Hetzelfde geldt voor een vraag die de hulp-agent niet kon beantwoorden zonder iets weg te geven.</li>
+            <li>Bij <strong>manipulatie</strong> (het voorfilter of de validator ziet een poging om de beoordeling te sturen) krijgt het team een vaste afwijzing: dat dit niet de bedoeling is en niet meetelt. Nooit een level-up op zo'n bericht.</li>
+            <li>Alles waar de AI normaal een operator bij had gehaald, staat achteraf met de reden als <strong>Nakijken</strong> in het <a href="ai_log.php?review=1">AI-logboek</a> en als tegel op het dashboard. Markeer ze met <em>AI had gelijk</em> of <em>AI had ongelijk</em>; een onterechte level-up draai je terug met <em>Level omlaag</em> bij het team.</li>
+            <li>Gaat er iets mis in de AI zelf (model niet bereikbaar, fout in de agent), dan hoort het team dat ook: "Er ging iets mis bij het beoordelen van jullie bericht … stuur het over een paar minuten nog eens." Zo'n fout staat los op het dashboard als tegel <strong>AI-fout</strong> (en in het <a href="ai_log.php?fout=1">AI-logboek</a> met de foutmelding) tot je hem met <em>AI had gelijk/ongelijk</em> hebt gezien, zodat een haperend model je niet ontgaat terwijl de AI zelf beslist. Zonder de schakelaar is een AI-fout een gewone escalatie en telt hij op dezelfde tegel mee tot je hem afhandelt.</li>
+            <li>Een oude of nog openstaande "Operator nodig"-melding houdt de AI met deze schakelaar niet meer tegen.</li>
+        </ul>
     </section>
 
     <section class="card" id="controle">
         <div class="card-title"><?= icon('trending-up') ?>Controle achteraf</div>
         <p>In het <a href="ai_log.php">AI-logboek</a> staat elke beoordeling van het actieve spel: wat elke agent zei, met zijn redenering, en wat er uiteindelijk gebeurde. Markeer beoordelingen met <em>AI had gelijk</em> of <em>AI had ongelijk</em>; de knoppen bij “Operator nodig” tellen ook mee. Zo zie je per opdracht hoe vaak de AI het met de operators eens was.</p>
+        <p>Bij <em>AI had ongelijk</em> kun je kort aangeven wat er mis was: <strong>te streng</strong> (het antwoord was goed genoeg), <strong>te soepel</strong> (het was niet goed genoeg), <strong>de reactie gaf te veel weg</strong>, <strong>vraag als antwoord gezien</strong> (of omgekeerd) of <strong>iets anders</strong>, met eventueel een notitie (hooguit 500 tekens, bijvoorbeeld “de huismeester is dezelfde persoon als de conciërge”). Het hoeft niet, maar de <a href="#leerronde">AI-leerronde</a> gebruikt het: te streng of te soepel kan ze met de rubric oplossen, de rest komt in haar rapport als werk voor een mens. Noem in de notitie geen teamnamen. Bij <em>AI had gelijk</em> vervallen reden en notitie.</p>
+        <p>Bij elke beoordeling bewaart het logboek ook met welke versie van de rubric en welke versie van de AI-instructies ze gemaakt is, zodat later te zien is of een fout al verholpen is.</p>
         <?= alertBox('info', '<strong>Advies:</strong> begin een nieuw spel met <strong>Suggesties</strong> of <strong>Antwoorden</strong>. Zet <strong>Automatisch</strong> pas aan als de overeenstemming per opdracht minstens 90 % is en er geen onterechte level-ups waren.') ?>
     </section>
 
@@ -297,6 +308,20 @@ include 'admin_header.php';
             <li>Met het vinkje <em>nieuwe rubric</em> stelt de opdracht-assistent eerst een nieuwe rubric voor en test de replay daarmee. De opdrachten zelf veranderen niet.</li>
             <li>De agent doet de replay tussen de echte teamberichten door: een lopend spel gaat voor. Reken op 10 à 15 seconden per teambericht.</li>
             <li>Bedenk bij het lezen: had de AI toen anders gereageerd, dan had het team daarna misschien iets anders geschreven. De replay meet dus per bericht, niet een heel spel.</li>
+        </ul>
+    </section>
+
+    <section class="card" id="leerronde">
+        <div class="card-title"><?= icon('trending-up') ?>AI-leerronde: de rubric bijstellen met jullie oordelen</div>
+        <p>Waar de AI het oneens was met een operator (je zette een team door dat de AI afwees, je draaide een level-up terug, of je markeerde <em>AI had ongelijk</em>), kan de AI van leren. Start een leerronde bij <a href="game.php#leerronde">Spelinstellingen</a> (kies opdrachten, of niets voor alle) of met de knop in het <a href="ai_log.php">AI-logboek</a>. De AI-agent doet haar tussen de echte teamberichten door. Er verandert niets aan het spel tot jij een voorstel overneemt.</p>
+        <ul class="plain">
+            <li>Per opdracht zoekt de AI de <strong>afwijkingen</strong>: beurten waar ze strenger of soepeler was dan de operator, beoordeeld met de rubric van nu. Een leer-agent stelt dan een paar concrete wijzigingen voor: een variant bij <em>ook goed</em>, een fout bij <em>veelgemaakte fouten</em>, een verduidelijking van de vraag, of een andere omschrijving van onvoldoende, voldoende of goed. De kern, de niveauregel, de aspecten zelf en wat verplicht is past alleen een operator aan.</li>
+            <li>Elk voorstel wordt <strong>gemeten</strong>: dezelfde berichten worden opnieuw beoordeeld met de huidige rubric en met het voorstel. Alleen een voorstel dat vaker met de operator eens is en er geen onterechte level-up bij maakt, wordt aangeboden.</li>
+            <li>Het voorstel staat daarna bij de opdracht in <a href="assignments.php">Opdrachten</a>, met de wijzigingen gemarkeerd en de cijfers. <strong>Overnemen</strong> houdt een goedgekeurde rubric goedgekeurd, zodat <em>Antwoorden</em> en <em>Automatisch</em> blijven werken; <strong>Verwerpen</strong> haalt het weg. Is de rubric intussen veranderd, dan is het voorstel verlopen.</li>
+            <li>Een opdracht <strong>zonder rubric</strong> krijgt een eerste rubric voorgesteld, opgesteld door de opdracht-assistent met de antwoorden die teams echt gaven en jullie oordelen erover. Neem die eerst <em>als concept</em> over en kijk hem na; met <em>Overnemen en goedkeuren</em> gaat de AI er meteen mee beoordelen (bij een opdracht die ze nu niet kan beoordelen: <em>Antwoorden</em> en <em>Automatisch</em> gaan dan werken). Overnemen wist de AI-tussenstand van de teams op dat level.</li>
+            <li>Kan de AI uit jullie oordelen niet opmaken wat je bedoelde (twee teams met hetzelfde antwoord, de één doorgezet en de ander niet), dan stelt ze <strong>een vraag</strong>, te zien bij de opdracht. Antwoord in een paar woorden, kies bij een vraag over één bericht <em>Dit antwoord was goed / niet goed</em>, of kies <em>Sla over</em>. Zijn alle vragen afgehandeld, dan kijkt de AI opnieuw naar die opdracht, en dan zonder nieuwe vragen. Je antwoord gaat alleen naar de leerronde, niet naar de beoordeling van teams.</li>
+            <li>Het <strong>rapport</strong> bij <a href="jobs.php">Taken</a> laat per opdracht zien wat er werd voorgesteld en waarom, wat de controles afkeurden, de rubrics naast elkaar met de meting per bericht, en wat niet met een rubric op te lossen is (een reactie die te veel weggaf, een gemiste vraag, een modelfout): dat is werk voor wie de AI zelf onderhoudt.</li>
+            <li>Bedenk: de rubric is geleerd van dezelfde berichten waarop hij gemeten is. De meting laat zien dat de bekende fouten verholpen zijn, niet dat het bij nieuwe teams beter gaat. Berichten waarin de AI manipulatie zag, tellen nooit mee.</li>
         </ul>
     </section>
 
