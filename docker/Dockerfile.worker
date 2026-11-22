@@ -1,28 +1,157 @@
-# Worker (worker-service/main.py): export/import, backup/restore en rapporten in de achtergrond.
-# Op basis van PHP-CLI, zodat de worker na een restore bin/migrate.php kan draaien.
-# Bouwen vanuit de repo-root: docker compose -f docker/docker-compose.yml up --build worker
+# syntax=docker/dockerfile:1
+#
+# leaderboard-low-side-worker
+#
+# The Leaderboard's background worker: worker-service/ from
+# projects/leaderboard, in a container of its own. It runs the jobs the
+# website queues in worker_jobs — a game exported or imported, a PDF report
+# per game, a full backup, a restore — and plans a nightly backup itself.
+# worker-service/README.md in the application is the design.
+#
+#   leaderboard-php ──enqueueJob()──► worker_jobs ◄──claim── leaderboard-worker
+#        │                                                         │
+#        └──── database, artifacts/, uploads/, storage/ ───────────┘
+#                    (the same four volumes, both read-write)
+#
+# NOT AI, AND NOT IN THE AI CONTAINER ON PURPOSE. This worker has no HTTP side
+# at all: it works directly on the database and the files, because a backup
+# has to read all of them and a restore has to replace all of them. That makes
+# it the container with the most access of the three, and leaderboard-ai the
+# one with the least — an API key, no files, and a route to ollama.com. Putting
+# the two together would give the container that sends team text to someone
+# else's data centre write access to every password hash and TOTP secret on
+# the site. They stay apart.
+#
+# WHY IT IS NOT PART OF THE PHP CONTAINER either: a restore puts the site into
+# maintenance mode and replaces the database under Apache's feet, and a backup
+# can run for minutes. A process with that lifetime does not belong under the
+# web server's supervisor, and it must be able to finish its job while Apache
+# is being replaced by an update — see stop_grace_period in the compose part.
+#
+# THE BUILD CONTEXT IS THE APPLICATION, as for the two images next to it:
+#
+#   docker build -f projects/leaderboard/docker/Dockerfile.worker \
+#                -t leaderboard-worker:latest  projects/leaderboard
+#
+# The same checkout matters even more here than for the agent: the worker
+# reads and writes the schema directly, and runs bin/migrate.php after a
+# restore. A worker from another version than the website would write a
+# database the website does not understand.
+#
+# The recipe is php-cli with Python on top, running as www-data, with the paths
+# of leaderboard-php (/var/www). docker-compose.yml runs the same image on a
+# laptop, on the same volumes as the web container.
 FROM php:8.3-cli
 
+# PHP-CLI because the worker runs bin/migrate.php after a restore, so that an
+# older backup gets the columns this version added. pdo_sqlite is already in
+# this image.
+#
+# Python from Debian rather than a second base image: the worker needs 3.10+
+# and the standard library, plus fpdf2 for the report. fonts-dejavu-core is
+# the report's Unicode font — without it the PDF falls back to Helvetica and
+# every character outside Latin-1 (a team called "Ωmega", an ö in a name)
+# becomes a '?'. tzdata, because the nightly backup is planned in local time
+# (TZ in the compose part) and a slim image has no zoneinfo.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv fonts-dejavu-core tzdata \
  && rm -rf /var/lib/apt/lists/*
 
+# fpdf2, pinned in the application's own requirements.txt — the one place a
+# version is chosen, so it is copied rather than repeated here.
 COPY worker-service/requirements.txt /opt/worker-requirements.txt
 RUN python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install --no-cache-dir -r /opt/worker-requirements.txt
 
-WORKDIR /var/www/leaderboard
-# Voor bin/migrate.php: conf/ (zonder config.php) en het script zelf
-COPY conf conf
-COPY bin/migrate.php bin/migrate.php
-COPY docker/worker-php-config.php conf/config.php
-COPY worker-service/main.py worker-service/main.py
-COPY worker-service/worker worker-service/worker
-# config.py leest alles uit de environment (WORKER_*)
-COPY docker/worker-config.py worker-service/config.py
+ENV PATH=/opt/venv/bin:$PATH \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
-# Zelfde gebruiker (uid 33) als Apache in de webcontainer: bestanden blijven voor beide schrijfbaar
+# For bin/migrate.php: the script and conf/, which it requires (config.php,
+# database.php and game.php, which pulls in auth, theme, totp, ai and worker).
+# conf/ sits next to bin/ as in the repository, because the requires are
+# relative. No PHPMailer: nothing on that path sends mail.
+COPY conf/            /var/www/conf/
+COPY bin/migrate.php  /var/www/bin/migrate.php
+RUN rm -f /var/www/conf/config.php /var/www/conf/config.php.example /var/www/conf/.gitignore
+
+# conf/config.php for migrate.php only. The paths are leaderboard-php's — the
+# same volumes are mounted at the same places — and nothing else in it is
+# used on this path: no mail, no links. Written as values, not getenv(),
+# because there is nothing in it for the node to set.
+COPY <<'EOF' /var/www/conf/config.php
+<?php
+/*
+ * Written by the image (projects/leaderboard/docker), not
+ * by the application. Only bin/migrate.php reads it, after a restore.
+ */
+define('DB_FILE', '/var/www/database/leaderboard.db');
+define('STORAGE_DIR', '/var/www/storage');
+define('ENABLE_EMAIL', false);
+define('BASE_URL', '');
+EOF
+
+# The worker: main.py and the worker/ package. NAMED rather than the whole
+# directory, so that a developer's worker-service/config.py (gitignored) never
+# ends up in a layer, and the tests and their fixtures stay out.
+COPY worker-service/main.py  /var/www/worker-service/main.py
+COPY worker-service/worker/  /var/www/worker-service/worker/
+
+# >>> worker/config.py IS PART OF THAT PACKAGE, and for a while it was not in
+#     the application's repository at all: worker-service/.gitignore said
+#     'config.py', which matched the module as well as the local file beside
+#     main.py. A checkout without it builds this image fine and then dies at
+#     start with "cannot import name 'config' from 'worker'". The build
+#     checks for it, so that failure happens here and not on the node.
+RUN test -f /var/www/worker-service/worker/config.py \
+ || { echo "worker-service/worker/config.py is missing from the checkout" >&2; exit 1; }
+
+# The settings, beside main.py where worker.config.load() looks for them. The
+# paths are fixed — they are where the volumes are mounted — and the rest comes
+# from WORKER_* in the compose part; anything not set there keeps the
+# application's default (worker/config.py). worker.config makes the numbers
+# ints, so strings from the environment are fine.
+#
+# STORAGE_DIR must be the same directory as STORAGE_DIR in leaderboard-php's
+# config.php, or a page enqueues an upload the worker cannot find.
+COPY <<'EOF' /var/www/worker-service/config.py
+"""Written by the image (projects/leaderboard/docker), not
+by the application. The paths are where compose.d/60-operation-darknet-gamers.yml
+mounts the shared volumes; the rest is WORKER_<NAME> from the environment."""
+
+import os
+
+DB_FILE = "/var/www/database/leaderboard.db"
+HTDOCS_DIR = "/var/www/htdocs"
+STORAGE_DIR = "/var/www/storage"
+APP_DIR = "/var/www"
+PHP_BIN = "php"
+
+for _key in ("POLL_INTERVAL", "RESULT_TTL_DAYS", "BACKUP_TIME", "BACKUP_KEEP", "BACKUP_MANUAL_DAYS",
+             "BACKUP_PRE_RESTORE_DAYS", "BACKUP_MIN_FREE_MB", "MAX_ARCHIVE_MB", "MAX_ARCHIVE_FILES",
+             "MAX_ATTACHMENT_MB", "MAX_GAME_ATTACHMENTS_MB",
+             "RESTORE_GRACE_SECONDS", "APP_VERSION"):
+    _value = os.environ.get(f"WORKER_{_key}")
+    # An EMPTY BACKUP_TIME is a choice (no nightly backup); for the rest, empty means "default"
+    if _value is not None and (_value != "" or _key == "BACKUP_TIME"):
+        globals()[_key] = _value
+EOF
+
+# www-data, uid 33 — the SAME user Apache runs as in leaderboard-php. Both
+# containers write the same volumes: an import creates files in artifacts/ and
+# uploads/ that Apache must serve, and a restore replaces the database that
+# Apache must write. A user of its own would leave half of every file
+# unreadable to the other side. leaderboard-php's entrypoint is what hands the
+# volumes to www-data, which is why this container waits for it.
 USER www-data
-ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1
-WORKDIR /var/www/leaderboard/worker-service
+WORKDIR /var/www/worker-service
+
+# No HEALTHCHECK. The website shows "Worker actief" when worker_status has a
+# heartbeat younger than 120 s, and that is the answer that means something; a
+# check here could only say a process exists.
+#
+# No STOPSIGNAL: the worker handles SIGTERM itself — it finishes the running
+# job (a backup is aborted, everything else completes), unregisters and exits.
+# That can take longer than docker's ten seconds, which is what
+# stop_grace_period in the compose part is for.
 CMD ["python3", "-u", "main.py"]

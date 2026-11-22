@@ -32,7 +32,7 @@ DEFAULTS = {
 
 _INT_KEYS = {"POLL_INTERVAL", "MAX_CHAT_TOKENS", "LLM_TIMEOUT"}
 
-# Environment-variabelen van docker/agent-config.py: AI_INTENT_MODEL, AI_INTENT_THINK, ...
+# Environment-variabelen van de config.py in docker/Dockerfile.agent: AI_INTENT_MODEL, AI_INTENT_THINK, ...
 ENV_NAMES = {
     "API_KEY": "AI_API_KEY",
     "API_KEY_DB": "AI_API_KEY_DB",

@@ -1,3 +1,6 @@
+# Build context of docker/Dockerfile is the repository root. Nothing the
+# image needs lives in docker/ (it writes its own config inline), and the
+# runtime data and local config must never reach an image layer.
 .git
 database
 storage
@@ -5,5 +8,4 @@ htdocs/artifacts
 conf/config.php*
 **/config.py
 **/__pycache__
-docker/*
-!docker/entrypoint.sh
+docker

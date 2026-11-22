@@ -6,5 +6,3 @@ conf/config.php*
 !worker-service/requirements.txt
 !worker-service/worker
 **/__pycache__
-!docker/worker-config.py
-!docker/worker-php-config.php

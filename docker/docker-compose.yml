@@ -1,3 +1,18 @@
+# Docker testomgeving, met DEZELFDE images als productie: Dockerfile,
+# Dockerfile.agent en Dockerfile.worker in deze map zijn wat de
+# deployment-repository (jmnl-external-servers,
+# deployments/jmnl/nodes/neo-jmnl-node/node.yml) bouwt en op
+# leaderboard.zebrawavestudios.com draait (DEPLOYMENT.md). Wat hier anders is
+# dan op de node, staat bij de services; instellingen in docker/.env
+# (.env.example).
+#
+# >>> VROEGER HAD docker/ EIGEN DEV-IMAGES, onder /var/www/leaderboard en op het
+#     host-netwerk. Die zijn opgegaan in de productie-images. Wat daardoor
+#     anders is: de webapp staat in /var/www (DB_FILE, STORAGE_DIR), luistert in
+#     de container op 8080 en is gepubliceerd op APP_PORT, en Mailpit heet
+#     voor de webapp 'mailpit' in plaats van 'localhost' (SMTP_HOST=mailpit).
+#     Een bestaand volume blijft gewoon werken: de mounts wijzen alleen naar
+#     het nieuwe pad.
 name: leaderboard
 
 services:
@@ -5,13 +20,20 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    # Host-netwerk: de AI-agent bereikt Ollama op localhost:11434 van de host
-    network_mode: host
+    image: leaderboard-php:dev
     init: true
     restart: unless-stopped
+    # Alleen lokaal: maakt de API key 'docker-agent' aan waarmee de agent
+    # hieronder zichzelf aanmeldt, en start daarna het entrypoint van het image.
+    # Op de node maakt een beheerder de key in de UI (DEPLOYMENT.md).
+    entrypoint: ["/bin/sh", "/dev-web-entrypoint.sh"]
+    command: ["apache2-foreground"]
+    ports:
+      # Links de poort op de host, rechts die in de container (vast 8080).
+      - "${APP_PORT:-8088}:8080"
     environment:
-      APP_PORT: ${APP_PORT:-8088}
-      BASE_URL: ${BASE_URL:-}
+      # Het publieke adres, voor de links in mails. Zonder waarde de hostpoort.
+      BASE_URL: ${BASE_URL:-http://localhost:${APP_PORT:-8088}}
       ENABLE_EMAIL: ${ENABLE_EMAIL:-false}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
@@ -25,40 +47,50 @@ services:
       REQUIRE_2FA_ADMIN: ${REQUIRE_2FA_ADMIN:-false}
       # Link onder "Tools" in de admin-zijbalk; leeg (DARKNET_CHAT_URL=) = niet tonen
       DARKNET_CHAT_URL: ${DARKNET_CHAT_URL-https://zebrawavesecurity.info/_dark_web_chat/}
-      # Maakt de API key 'docker-agent' aan voor de agent-container
+      # Maakt de API key 'docker-agent' aan voor de agent-container (dev-web-entrypoint.sh)
       AI_AGENT_ENABLED: ${AI_AGENT_ENABLED:-1}
-      # Worker: grootste archief voor import/restore (MB) en hoe lang exports en rapporten te downloaden zijn
+      # Worker: grootste archief voor import/restore (MB) en hoe lang exports en
+      # rapporten te downloaden zijn. Dezelfde waarden gaan naar de worker.
       MAX_ARCHIVE_MB: ${WORKER_MAX_ARCHIVE_MB:-10240}
-      WORKER_RESULT_TTL_DAYS: ${WORKER_RESULT_TTL_DAYS:-7}
-      # Bijlagen: grootste bestand en alle bijlagen van één spel samen (MB); dezelfde waarden gaan naar de worker
+      RESULT_TTL_DAYS: ${WORKER_RESULT_TTL_DAYS:-7}
+      # Bijlagen: grootste bestand en alle bijlagen van één spel samen (MB)
       MAX_ATTACHMENT_MB: ${MAX_ATTACHMENT_MB:-500}
       MAX_GAME_ATTACHMENTS_MB: ${MAX_GAME_ATTACHMENTS_MB:-2048}
     volumes:
-      - database:/var/www/leaderboard/database
-      - artifacts:/var/www/leaderboard/htdocs/artifacts
-      - uploads:/var/www/leaderboard/htdocs/uploads
+      - ./dev-web-entrypoint.sh:/dev-web-entrypoint.sh:ro
+      - database:/var/www/database
+      - artifacts:/var/www/htdocs/artifacts
+      - uploads:/var/www/htdocs/uploads
       # Uploads, exports, rapporten en backups van de worker (buiten de webroot)
-      - storage:/var/www/leaderboard/storage
-      # Live wijzigingen in de PHP-pagina's zonder rebuild:
-      # - ../htdocs:/var/www/leaderboard/htdocs
+      - storage:/var/www/storage
+      # PHP-wijzigingen direct zien zonder rebuild (dan wel de healthcheck van
+      # het image kwijt: /healthz.php schrijft de Dockerfile in htdocs/):
+      # - ../htdocs:/var/www/htdocs:ro
 
-  # AI-agent: haalt teamberichten en design-taken op via api.php en gebruikt de Ollama op de host
   agent:
     build:
       context: ..
       dockerfile: docker/Dockerfile.agent
-    # Host-netwerk: Ollama luistert op de host alleen op localhost:11434
+    image: leaderboard-ai:dev
+    # Host-netwerk: de agent bereikt Ollama op localhost:11434 van de host
+    # (Ollama luistert standaard alleen op localhost) en de webapp op APP_PORT.
+    # Dit werkt alleen op Linux.
     network_mode: host
     init: true
     restart: unless-stopped
-    # SIGINT: de agent meldt zich dan netjes af (unregister_agent)
     stop_signal: SIGINT
     depends_on:
       - leaderboard
+    # Alleen lokaal: haalt de key 'docker-agent' uit de database van de
+    # webcontainer als AI_API_KEY leeg is, en zet hem in LEADERBOARD_API_KEY,
+    # de naam die het image leest. Op de node komt die uit leaderboard.env.
+    entrypoint: ["/bin/sh", "/dev-agent-entrypoint.sh"]
+    # De database is van www-data (uid 33) en zijn map is 0750, en het image
+    # draait als nobody: lokaal leest de agent hem daarom als www-data.
+    user: "33:33"
     environment:
       APP_PORT: ${APP_PORT:-8088}
       AI_AGENT_ENABLED: ${AI_AGENT_ENABLED:-1}
-      # Model en denkniveau per agent; leeg = de standaard (gpt-oss:20b-cloud / gpt-oss:120b-cloud, zie agentic-service/README.md)
       AI_INTENT_MODEL: ${AI_INTENT_MODEL:-}
       AI_INTENT_THINK: ${AI_INTENT_THINK:-}
       AI_HELPER_MODEL: ${AI_HELPER_MODEL:-}
@@ -70,34 +102,33 @@ services:
       AI_DESIGNER_MODEL: ${AI_DESIGNER_MODEL:-}
       AI_DESIGNER_THINK: ${AI_DESIGNER_THINK:-}
       AI_POLL_INTERVAL: ${AI_POLL_INTERVAL:-10}
-      # 1 = alleen Ollama-cloudmodellen (-cloud/:cloud); de agent weigert lokale modellen
       AI_CLOUD_ONLY: ${AI_CLOUD_ONLY:-1}
       AI_MAX_CHAT_TOKENS: ${AI_MAX_CHAT_TOKENS:-}
       AI_LLM_TIMEOUT: ${AI_LLM_TIMEOUT:-}
       OLLAMA_URL: ${OLLAMA_URL:-http://localhost:11434/api/chat}
-      # Leeg = de key 'docker-agent' uit de database en api.php van de webcontainer
+      # Leeg = de key 'docker-agent' uit de database
       AI_API_KEY: ${AI_API_KEY:-}
       AI_BASE_URL: ${AI_BASE_URL:-}
     volumes:
-      # Alleen lezen: voor de API key die de webcontainer aanmaakt
+      - ./agent-entrypoint.sh:/dev-agent-entrypoint.sh:ro
+      # Alleen lezen: de agent haalt hier de key 'docker-agent' uit
       - database:/data:ro
 
-  # Worker: export/import, backup/restore en rapporten (worker-service/README.md). Werkt direct op de
-  # database en de bestanden, dus lezen én schrijven op dezelfde volumes als de webcontainer.
   worker:
     build:
       context: ..
       dockerfile: docker/Dockerfile.worker
+    image: leaderboard-worker:dev
     init: true
     restart: unless-stopped
-    # SIGINT: de lopende taak wordt afgemaakt en de worker meldt zich af
+    # Laat een lopende taak afronden; de worker meldt zich af bij SIGINT
     stop_signal: SIGINT
     stop_grace_period: 2m
     depends_on:
       - leaderboard
     environment:
-      # Tijdzone voor de nachtelijke backup
       TZ: ${TZ:-Europe/Amsterdam}
+      # Nachtelijke backup (leeg = uit) en hoe lang backups bewaard blijven
       WORKER_BACKUP_TIME: ${WORKER_BACKUP_TIME-03:00}
       WORKER_BACKUP_KEEP: ${WORKER_BACKUP_KEEP:-}
       WORKER_BACKUP_MANUAL_DAYS: ${WORKER_BACKUP_MANUAL_DAYS:-}
@@ -109,16 +140,20 @@ services:
       WORKER_MAX_GAME_ATTACHMENTS_MB: ${MAX_GAME_ATTACHMENTS_MB:-2048}
       WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-}
       WORKER_APP_VERSION: ${WORKER_APP_VERSION:-}
+    # Dezelfde volumes als de webcontainer, op dezelfde paden (lezen én schrijven)
     volumes:
-      - database:/var/www/leaderboard/database
-      - artifacts:/var/www/leaderboard/htdocs/artifacts
-      - uploads:/var/www/leaderboard/htdocs/uploads
-      - storage:/var/www/leaderboard/storage
+      - database:/var/www/database
+      - artifacts:/var/www/htdocs/artifacts
+      - uploads:/var/www/htdocs/uploads
+      - storage:/var/www/storage
 
-  # Vangt alle uitgaande mail op: SMTP op localhost:1025, webinterface op http://localhost:8025
+  # Vangt alle mail op in plaats van hem te versturen. Voor de webapp heet hij
+  # 'mailpit' (SMTP_HOST=mailpit, SMTP_PORT=1025); de mail lees je op
+  # http://localhost:8025.
   mailpit:
     image: axllent/mailpit:v1.27.0
-    network_mode: host
+    ports:
+      - "127.0.0.1:8025:8025"
     restart: unless-stopped
 
 volumes:

@@ -1,18 +1,196 @@
-# AI-agent (agentic-service/main.py): beoordeelt teamberichten en helpt met rubrics, via Ollama.
-# Bouwen vanuit de repo-root: docker compose -f docker/docker-compose.yml up --build agent
-FROM python:3.12-slim
+# syntax=docker/dockerfile:1
+#
+# leaderboard-low-side-ai
+#
+# The Leaderboard's agentic AI service: agentic-service/ from
+# projects/leaderboard (the application now calls itself OperationRoom), in a
+# container of its own.
+#
+# It reads every team message on api.php and, depending on the team's AI mode,
+# suggests a reply to the operator, replies to the team itself, or levels the
+# team up itself — the last two only for assignments with an approved rubric,
+# and every decision is checked again by the server (submitEvaluation(), which
+# can only ever LOWER a decision). It also runs the assignment assistant, which
+# helps an operator write a rubric. Five agents do that work — intent, helper,
+# assessor, validator and designer — but they are one Python process with one
+# loop: team messages first, then design jobs. agentic-service/README.md in the
+# application is the design.
+#
+# ONE PROCESS, SO NOTHING TO SUPERVISE. Unlike genai-ai, which runs three
+# workers side by side, everything AI in this application is that one loop.
+# The other Python service, worker-service/, is not AI at all — it exports,
+# imports, backs up and restores — and it is the container leaderboard-worker,
+# for a reason given in its Dockerfile.
+#
+# THE LEADERBOARD WORKS WITHOUT IT. Stop this container and the application
+# carries on exactly as before, minus the AI: every team message waits for an
+# operator. That is worth knowing because this is the one part of the
+# application that talks to a model in someone else's data centre.
+#
+# THE BUILD CONTEXT IS THE APPLICATION, NOT THIS DIRECTORY — the same
+# arrangement, and for the same reasons, as the leaderboard-low-side-php image
+# next to it:
+#
+#   docker build -f projects/leaderboard/docker/Dockerfile.agent \
+#                -t leaderboard-ai:latest  projects/leaderboard
+#
+# The images share one context on purpose. The agent speaks api.php's contract
+# — get_pending, claim_task, submit_evaluation, the design jobs, heartbeat —
+# and that contract lives in one repository. Building both from the same
+# checkout is what keeps an agent from talking to a server that has moved on.
+#
+# This image does not touch the database at all — see below — and takes the key
+# from leaderboard.env like every other secret on the node. On a laptop,
+# docker-compose.yml mounts agent-entrypoint.sh over the entrypoint, which
+# reads the key out of the web container's database volume instead and hands
+# it over as LEADERBOARD_API_KEY; the image itself is the same.
+#
+# WHY IT IS NOT PART OF THE PHP CONTAINER. It is a second process with a second
+# lifetime: it spends its time waiting on a model that can take minutes to
+# answer, and it must be able to crash, be restarted or be switched off without
+# taking the web server with it. It also draws the line the node cares about —
+# this is the container with the API key and the outbound requests to
+# ollama.com, and it has NO access to the database or the files.
+#
+# More than one agent may run: a claim locks a team or an assignment for five
+# minutes (claim_task, claim_design), so two agents never work on the same
+# thing. One is enough here; ai-ollama takes one request at a time anyway.
+FROM python:3.13-slim
 
-RUN pip install --no-cache-dir requests==2.32.3 \
- && useradd --create-home --uid 10001 agent
+# Unbuffered, because this container's stdout IS its log: compose sends it
+# straight to logging-proxy with the syslog driver, and a buffered logger would
+# hold a line back until the buffer filled.
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
-COPY agentic-service/main.py .
-COPY agentic-service/agentic agentic
-# config.py leest alles uit de environment (main.py doet "import config")
-COPY docker/agent-config.py config.py
-COPY docker/agent-entrypoint.sh /usr/local/bin/agent-entrypoint
-RUN chmod +x /usr/local/bin/agent-entrypoint
 
-USER agent
-ENV PYTHONUNBUFFERED=1
-ENTRYPOINT ["agent-entrypoint"]
+# The only dependency (agentic-service/README.md and the application's own
+# Dockerfile.agent name it, there is no requirements.txt). Pinned rather than
+# floating for the usual reason: what an image
+# contains should not depend on the day it was built.
+RUN pip install --no-cache-dir requests==2.32.4
+
+# The agent: main.py and the agentic/ package, which carries its prompts in
+# agentic/prompts/*.md. The ONLY things taken from the application: no PHP, no
+# database, no htdocs, and not the tests, evals or tools beside them. This
+# container reaches the application the same way any other API client would.
+#
+# NAMED, not 'COPY agentic-service/ .': the build reads the submodule's WORKING
+# TREE, and on a developer's machine agentic-service/config.py exists with a
+# real API key in it — gitignored, so invisible to 'git status', and copied
+# into a layer by a wildcard.
+COPY agentic-service/main.py ./
+COPY agentic-service/agentic/ ./agentic/
+
+# main.py does 'import config' and hands it to agentic.settings.load_settings(),
+# which takes every name it knows from that module and the application's
+# default for the rest. This is the deployment's version of that file: the
+# application's own environment reader (agentic.settings.from_env, the same
+# AI_* names its docker-compose.yml uses), with the node's two names for the
+# key and the URL mapped onto it.
+#
+# >>> READ THE NOTE ON BASE_URL. It is a genuine trap: the name means one thing
+#     in the application's config.php and another in the agent's config.py.
+COPY <<'EOF' /app/config.py
+"""Written by the image (projects/leaderboard/docker), not by
+the application. agentic-service/config.py in the project is a file of literal
+values; this one reads the environment, so that a key never enters an image
+layer and compose.d/60-operation-darknet-gamers.yml stays the one place the
+settings are written down."""
+
+import os
+
+from agentic.settings import from_env
+
+_env = dict(os.environ)
+
+# The API key from the Leaderboard's own "API Keys" screen. It cannot exist
+# before the application does — the entrypoint refuses to start without it and
+# says where to make one. LEADERBOARD_API_KEY, not the application's
+# AI_API_KEY, because that is the name leaderboard.env on this node has always
+# carried it under; a key minted for the previous agent works unchanged.
+_env["AI_API_KEY"] = os.environ.get("LEADERBOARD_API_KEY", "").strip()
+
+# >>> NOT THE SAME BASE_URL AS THE PHP CONTAINER'S.
+#
+#     In conf/config.php, BASE_URL is the site's PUBLIC address, because it
+#     goes into mails: https://leaderboard.zebrawavestudios.com
+#     Here, in the agent's config.py, BASE_URL is the full URL of the API
+#     ENDPOINT it posts to: http://leaderboard-php:8080/api.php
+#
+#     One name, two meanings, in one application. So the environment variable
+#     is called LEADERBOARD_API_URL and the confusion is confined to this line.
+#
+# The default is container-to-container over jmnl-network: the agent has no
+# business going out to the public name and back in through nginx to reach a
+# service standing next to it.
+_env["AI_BASE_URL"] = os.environ.get("LEADERBOARD_API_URL", "http://leaderboard-php:8080/api.php")
+
+globals().update(from_env(_env))
+EOF
+
+COPY <<'EOF' /entrypoint.sh
+#!/bin/sh
+#
+# Check the one setting that cannot have a default, then become the agent.
+#
+# Environment:
+#   LEADERBOARD_API_KEY   API key from the Leaderboard's "API Keys" screen
+#                                                              [required]
+#   LEADERBOARD_API_URL   full URL of api.php
+#                                    [default: http://leaderboard-php:8080/api.php]
+#   OLLAMA_URL            ollama's chat endpoint
+#   AI_INTENT_MODEL, AI_HELPER_MODEL, AI_ASSESSOR_MODELS, AI_VALIDATOR_MODEL,
+#   AI_DESIGNER_MODEL and their AI_*_THINK, AI_POLL_INTERVAL, AI_CLOUD_ONLY,
+#   AI_MAX_CHAT_TOKENS, AI_LLM_TIMEOUT
+#                         optional; unset means the application's default
+#                         (agentic/settings.py)
+set -e
+
+# Refusing to start beats running with an empty key: without this the agent
+# would poll forever, log a 401 at every round, and show up on the operator's
+# dashboard as an agent that is never there.
+if [ -z "${LEADERBOARD_API_KEY:-}" ]; then
+    echo "leaderboard-ai: LEADERBOARD_API_KEY must be set." >&2
+    echo "leaderboard-ai: log in at https://leaderboard.zebrawavestudios.com/ as an admin," >&2
+    echo "leaderboard-ai: open 'API Keys', generate one, and write it into" >&2
+    echo "leaderboard-ai: /etc/jmnl/leaderboard/leaderboard.env on the node, then" >&2
+    echo "leaderboard-ai: 'docker-compose ... up -d leaderboard-ai' (not 'restart':" >&2
+    echo "leaderboard-ai: env_file is read when the container is created)." >&2
+    exit 2
+fi
+
+echo "leaderboard-ai: api ${LEADERBOARD_API_URL:-http://leaderboard-php:8080/api.php}, ollama ${OLLAMA_URL:-http://localhost:11434/api/chat}"
+
+# main.py itself refuses a model that does not run in the cloud
+# (AI_CLOUD_ONLY, on by default) and exits 2 naming it; this node has no GPU
+# and ai-ollama's 4 GB would not hold a model worth running anyway.
+exec python main.py
+EOF
+RUN chmod +x /entrypoint.sh
+
+# Non-root. This container holds an API key for the application and a route to
+# the model server, and nothing it does needs a privilege of any kind. It also
+# opens no port: everything it does is an outbound request, so there is nothing
+# to reach it on.
+#
+# 65534:65534 rather than the name, so the numbers are what land on any file
+# this ever touches.
+USER 65534:65534
+
+# No HEALTHCHECK. The thing worth knowing about this agent is not whether its
+# process is alive but whether the operator's dashboard still sees its
+# heartbeat — "actief", or "model niet bereikbaar" when ai-ollama does not
+# answer — and the application already shows that. A healthcheck here could
+# only report that a process exists, which it would do just as cheerfully
+# while every request came back 401.
+#
+# No STOPSIGNAL either. The previous agent needed SIGINT, because it handled
+# nothing else and a python process without a SIGTERM handler ignores SIGTERM
+# as PID 1. This one handles both: it finishes the current task, calls
+# unregister_agent() and exits. A task can outlast docker's grace period — a
+# validator thinking "high" — and is then cut off; its claim simply expires
+# after five minutes and the message is picked up again.
+
+ENTRYPOINT ["/entrypoint.sh"]

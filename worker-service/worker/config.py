@@ -2,7 +2,7 @@
 
 Zie de tabel in README.md en config.py.sample. Relatieve paden zijn ten opzichte van worker-service/ (of
 base_dir), zodat de worker vanuit elke werkmap hetzelfde vindt. Getallen worden altijd int, ook als ze als
-tekst binnenkomen (docker/worker-config.py zet ze uit de environment).
+tekst binnenkomen (de config.py in docker/Dockerfile.worker zet ze uit de environment).
 """
 import importlib.util
 import os

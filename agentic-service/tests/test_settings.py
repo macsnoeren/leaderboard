@@ -1,5 +1,4 @@
 """Config per agent, ASSESSOR_MODELS als lijst, standaarden."""
-import importlib.util
 import os
 import types
 import unittest
@@ -7,14 +6,22 @@ from unittest import mock
 
 from agentic.settings import DEFAULTS, from_env, is_cloud_model, load_settings, local_models, split_models
 
-DOCKER_CONFIG = os.path.join(os.path.dirname(__file__), "..", "..", "docker", "agent-config.py")
+# The config.py of the Docker image (the one neo.jmnl.nl runs) is written inline
+# in docker/Dockerfile.agent, as a heredoc; the test runs exactly that text.
+DOCKERFILE = os.path.join(os.path.dirname(__file__), "..", "..", "docker", "Dockerfile.agent")
+
+
+def docker_config_source():
+    with open(DOCKERFILE, encoding="utf-8") as fh:
+        text = fh.read()
+    start = text.index("COPY <<'EOF' /app/config.py\n") + len("COPY <<'EOF' /app/config.py\n")
+    return text[start:text.index("\nEOF\n", start)]
 
 
 def load_docker_config(env):
-    spec = importlib.util.spec_from_file_location("docker_agent_config", DOCKER_CONFIG)
-    module = importlib.util.module_from_spec(spec)
+    module = types.ModuleType("docker_agent_config")
     with mock.patch.dict(os.environ, env, clear=True):
-        spec.loader.exec_module(module)
+        exec(compile(docker_config_source(), DOCKERFILE, "exec"), module.__dict__)
     return module
 
 
@@ -47,11 +54,14 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(values["POLL_INTERVAL"], 30)
 
     def test_docker_agent_config(self):
-        module = load_docker_config({"AI_API_KEY": "k", "AI_BASE_URL": "http://x/api.php",
+        # The image reads the key and the address under the names of the node's
+        # leaderboard.env and maps them onto AI_API_KEY and AI_BASE_URL.
+        module = load_docker_config({"LEADERBOARD_API_KEY": "k", "LEADERBOARD_API_URL": "http://x/api.php",
                                      "AI_ASSESSOR_MODELS": "a, b", "AI_VALIDATOR_THINK": "medium"})
         self.assertEqual(module.ASSESSOR_MODELS, ["a", "b"])
         self.assertEqual(module.VALIDATOR_THINK, "medium")
         self.assertEqual(module.API_KEY, "k")
+        self.assertEqual(module.BASE_URL, "http://x/api.php")
         self.assertEqual(module.HELPER_MODEL, DEFAULTS["HELPER_MODEL"])
         self.assertEqual(module.API_KEY_DB, "")  # alleen gezet als de entrypoint de key uit de database haalt
         self.assertEqual(module.API_KEY_NAME, "docker-agent")

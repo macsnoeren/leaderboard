@@ -1,7 +1,13 @@
 #!/bin/sh
-# Start de AI-agent. De API key komt uit AI_API_KEY, of anders uit de database van de
-# webcontainer (volume read-only op /data), waar de webcontainer de key 'docker-agent' aanmaakt.
+# Start de AI-agent LOKAAL (docker-compose.yml mount dit over het entrypoint van
+# het productie-image heen; op de node draait dat entrypoint zelf). De API key
+# komt uit AI_API_KEY, of anders uit de database van de webcontainer (volume
+# read-only op /data), waar dev-web-entrypoint.sh de key 'docker-agent' aanmaakt.
 # In dat laatste geval leest de agent de key daar bij een 401 opnieuw (AI_API_KEY_DB).
+#
+# Het image leest de key en het adres van de webapp als LEADERBOARD_API_KEY en
+# LEADERBOARD_API_URL (zijn config.py zet ze om naar AI_API_KEY en AI_BASE_URL),
+# dus die twee worden hieronder ook gezet.
 set -e
 
 if [ "${AI_AGENT_ENABLED:-1}" != "1" ]; then
@@ -64,5 +70,6 @@ except Exception as e:
     print(f"Waarschuwing: Ollama niet bereikbaar op {base}: {e}")
 EOF
 
+export LEADERBOARD_API_KEY="$AI_API_KEY" LEADERBOARD_API_URL="$AI_BASE_URL"
 echo "Agent gebruikt $AI_BASE_URL en Ollama op $OLLAMA_URL"
 exec python3 -u main.py
