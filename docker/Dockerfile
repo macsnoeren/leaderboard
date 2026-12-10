@@ -65,6 +65,10 @@
 #     worker are the containers leaderboard-ai and leaderboard-worker, built
 #     from the same checkout by the Dockerfiles next to this one.
 FROM php:8.3-apache
+# Every Debian package of the base brought to the build day's security fixes:
+# the tag is rebuilt upstream only now and then. The deployment pulls the base
+# fresh before each build, so this layer is not cached forever.
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
 
 # Everything the application uses is already compiled into this image:
 # pdo_sqlite and sqlite3 for the database, mbstring and openssl for PHPMailer,

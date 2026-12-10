@@ -42,6 +42,10 @@
 # of leaderboard-php (/var/www). docker-compose.yml runs the same image on a
 # laptop, on the same volumes as the web container.
 FROM php:8.3-cli
+# Every Debian package of the base brought to the build day's security fixes:
+# the tag is rebuilt upstream only now and then. The deployment pulls the base
+# fresh before each build, so this layer is not cached forever.
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
 
 # PHP-CLI because the worker runs bin/migrate.php after a restore, so that an
 # older backup gets the columns this version added. pdo_sqlite is already in
